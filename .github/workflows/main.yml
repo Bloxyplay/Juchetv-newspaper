@@ -1,54 +1,142 @@
-name: KoryoFront Main Live Stream
+name: Capture clip from M3U8
 
 on:
-  schedule:
-    # 09:57 UTC is exactly 4:27 PM Myanmar Time (MMT)
-    - cron: '57 9 * * *'
   workflow_dispatch:
+    inputs:
+      source_url:
+        description: "Source HLS playlist"
+        required: true
+        default: "https://stream.intchoson.com/kctv/main_stream.m3u8"
+        type: string
+      clip_seconds:
+        description: "Clip length in seconds (max 3600)"
+        required: true
+        default: "60"
+        type: string
+      clip_name:
+        description: "File name without extension (blank = timestamp)"
+        required: false
+        default: ""
+        type: string
+      crf:
+        description: "Compression: 18 (best, big files) to 30 (smaller). 26 = light compression"
+        required: true
+        default: "26"
+        type: string
+      destination:
+        description: "Where to save the clip"
+        required: true
+        default: repo
+        type: choice
+        options:
+          - repo
+          - release
 
 permissions:
-  actions: write
+  contents: write
 
 concurrency:
-  group: "koryofront-stream"
-  cancel-in-progress: true
+  group: capture-clip
+  cancel-in-progress: false
 
 jobs:
-  stream-to-youtube:
+  capture:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install FFmpeg Dependencies
+      - name: Install ffmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install ffmpeg -y
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
 
-      - name: Launch KoryoFront 1080p50 Relay
+      - name: Record clip (720p .ts)
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+          SECS: ${{ inputs.clip_seconds }}
+          CLIP_NAME: ${{ inputs.clip_name }}
+          CRF: ${{ inputs.crf }}
         run: |
-          echo "Starting KoryoFront Progressive 1080p50 High-Bitrate Engine..."
+          set -uo pipefail
+          [[ "$SECS" =~ ^[0-9]+$ ]] || SECS=60
+          [ "$SECS" -gt 3600 ] && SECS=3600
+          [ "$SECS" -lt 1 ] && SECS=1
+          [[ "$CRF" =~ ^[0-9]+$ ]] || CRF=26
+          [ "$CRF" -lt 18 ] && CRF=18
+          [ "$CRF" -gt 32 ] && CRF=32
 
-          while true; do
-            echo "Connecting to KoryoFront source stream..."
+          NAME=$(printf '%s' "$CLIP_NAME" | tr -cd 'A-Za-z0-9_-')
+          [ -z "$NAME" ] && NAME="clip_$(date -u +%Y%m%d_%H%M%S)"
+          RAW="$RUNNER_TEMP/raw.ts"
+          OUT="$RUNNER_TEMP/$NAME.ts"
+          : > "$RAW"
 
-            ffmpeg -hide_banner \
-              -allowed_extensions ALL \
-              -protocol_whitelist file,crypto,data,http,https,tcp,tls \
-              -reconnect 1 -reconnect_at_eof 0 -reconnect_streamed 1 -reconnect_delay_max 10 \
-              -fflags +genpts+nobuffer \
-              -max_delay 3000000 \
-              -thread_queue_size 8192 \
-              -i "https://kctv.koryofront.org/stream/index.m3u8" \
-              -i "Juchetv-watermark.png" \
-              -filter_complex "[1:v]scale=280:-1,format=rgba,colorchannelmixer=aa=0.5[wm];[0:v]scale=1920:1080[main];[main][wm]overlay=W-w-40:40[outv]" \
-              -map "[outv]" \
-              -map 0:a \
-              -c:v libx264 -preset veryfast -threads 0 \
-              -b:v 9000k -maxrate 9000k -bufsize 18000k -pix_fmt yuv420p -g 100 -fps_mode cfr -r 50 \
-              -c:a aac -b:a 128k -async 1 \
-              -f flv "rtmp://a.rtmp.youtube.com/live2/rw15-frbk-d1ec-35f9-avt2" || true
+          # 1) Capture the source untouched. If the unstable source drops,
+          #    reconnect and keep appending until the requested length is reached.
+          END=$(( $(date +%s) + SECS ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            LEFT=$(( END - $(date +%s) ))
+            ffmpeg -hide_banner -loglevel warning \
+              -user_agent "Mozilla/5.0" \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 \
+              -rw_timeout 15000000 \
+              -i "$SOURCE_URL" \
+              -map 0:v:0? -map 0:a:0? -c copy -t "$LEFT" \
+              -f mpegts pipe:1 >> "$RAW" </dev/null
+            if [ "$(date +%s)" -lt "$END" ]; then
+              echo "::warning::Source dropped, retrying in 3s"; sleep 3
+            fi
+          done
+          [ -s "$RAW" ] || { echo "::error::Nothing was captured"; exit 1; }
 
-            echo "Stream dropped. Re-establishing connection link in 5 seconds..."
+          # 2) Re-encode: 720p (never upscaled), light compression, MPEG-TS output.
+          ffmpeg -hide_banner -loglevel warning -fflags +genpts -i "$RAW" \
+            -map 0:v:0? -map 0:a:0? \
+            -vf "scale=-2:'min(720,ih)',format=yuv420p" \
+            -c:v libx264 -preset medium -crf "$CRF" \
+            -maxrate 3000k -bufsize 6000k -g 60 -keyint_min 60 \
+            -c:a aac -b:a 128k -ar 44100 -ac 2 -af "aresample=async=1:first_pts=0" \
+            -f mpegts "$OUT" </dev/null || { echo "::error::Encoding failed"; exit 1; }
+          rm -f "$RAW"
+
+          SIZE=$(stat -c %s "$OUT")
+          [ "$SIZE" -gt 0 ] || { echo "::error::Empty output"; exit 1; }
+          echo "Final clip: $(( SIZE / 1024 / 1024 )) MB, $(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT")s"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+
+      - name: Save to repo (clips/)
+        if: inputs.destination == 'repo'
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          set -uo pipefail
+          mkdir -p clips
+          SIZE=$(stat -c %s "$OUT")
+          LIMIT=94000000     # 500,000 TS packets x 188 bytes, safely under GitHub's 100 MiB block
+          if [ "$SIZE" -le "$LIMIT" ]; then
+            cp "$OUT" "clips/$NAME.ts"
+          else
+            split -b "$LIMIT" -d -a 3 --additional-suffix=.ts "$OUT" "clips/$NAME.part"
+            echo "Split into parts. Rejoin with: cat $NAME.part*.ts > $NAME.ts"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add clips
+          git commit -m "Add clip $NAME"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin "$REF" && git push origin "HEAD:$REF" && exit 0
             sleep 5
           done
+          echo "::error::Push failed (protected branch?)"; exit 1
+
+      - name: Save to GitHub Release
+        if: inputs.destination == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_URL: ${{ inputs.source_url }}
+          SECS: ${{ inputs.clip_seconds }}
+        run: |
+          gh release create "clip-$NAME" "$OUT" \
+            --title "Clip $NAME" \
+            --notes "Captured $(date -u '+%Y-%m-%d %H:%M:%S') UTC from $SOURCE_URL (requested ${SECS}s)"
