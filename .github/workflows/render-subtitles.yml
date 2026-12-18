@@ -33,7 +33,6 @@ jobs:
             "name": "subtitle-video",
             "private": true,
             "version": "1.0.0",
-            "type": "module",
             "dependencies": {
               "@motion-canvas/2d": "^3.17.2",
               "@motion-canvas/core": "^3.17.2",
@@ -58,8 +57,12 @@ jobs:
 
           cat > vite.config.ts <<'EOF'
           import {defineConfig} from 'vite';
-          import motionCanvas from '@motion-canvas/vite-plugin';
-          import ffmpeg from '@motion-canvas/ffmpeg';
+          import motionCanvasImport from '@motion-canvas/vite-plugin';
+          import ffmpegImport from '@motion-canvas/ffmpeg';
+
+          // CJS/ESM interop: the plugins may arrive as a function or as {default: fn}
+          const motionCanvas: any = (motionCanvasImport as any).default ?? motionCanvasImport;
+          const ffmpeg: any = (ffmpegImport as any).default ?? ffmpegImport;
 
           export default defineConfig({
             plugins: [motionCanvas(), ffmpeg()],
