@@ -1,0 +1,312 @@
+name: Render subtitles video (Motion Canvas)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Find the SRT file
+        run: |
+          SRT=$(ls *.srt | head -n 1)
+          echo "Using SRT: $SRT"
+          echo "SRT=$SRT" >> "$GITHUB_ENV"
+
+      - name: Create the Motion Canvas project
+        run: |
+          mkdir -p mc/src/scenes
+          cd mc
+
+          cat > package.json <<'EOF'
+          {
+            "name": "subtitle-video",
+            "private": true,
+            "version": "1.0.0",
+            "type": "module",
+            "dependencies": {
+              "@motion-canvas/2d": "^3.17.2",
+              "@motion-canvas/core": "^3.17.2",
+              "@motion-canvas/ffmpeg": "latest",
+              "@motion-canvas/ui": "^3.17.2",
+              "@motion-canvas/vite-plugin": "^3.17.2",
+              "@fontsource/noto-sans-myanmar": "^5.0.0",
+              "puppeteer": "^22.9.0",
+              "typescript": "^5.0.4",
+              "vite": "^4.0.0"
+            }
+          }
+          EOF
+
+          cat > tsconfig.json <<'EOF'
+          {
+            "extends": "@motion-canvas/2d/tsconfig.project.json",
+            "compilerOptions": { "resolveJsonModule": true },
+            "include": ["src"]
+          }
+          EOF
+
+          cat > vite.config.ts <<'EOF'
+          import {defineConfig} from 'vite';
+          import motionCanvas from '@motion-canvas/vite-plugin';
+          import ffmpeg from '@motion-canvas/ffmpeg';
+
+          export default defineConfig({
+            plugins: [motionCanvas(), ffmpeg()],
+          });
+          EOF
+
+          cat > src/project.ts <<'EOF'
+          import {makeProject} from '@motion-canvas/core';
+          import subtitles from './scenes/subtitles?scene';
+
+          export default makeProject({scenes: [subtitles]});
+          EOF
+
+          # Render settings: 1920x1080, 30 fps, black background, FFmpeg MP4 exporter
+          cat > src/project.meta <<'EOF'
+          {
+            "version": 1,
+            "shared": {
+              "background": "#000000",
+              "range": [0, null],
+              "size": {"x": 1920, "y": 1080},
+              "audioOffset": 0
+            },
+            "preview": {"fps": 30, "resolutionScale": 1},
+            "rendering": {
+              "fps": 30,
+              "resolutionScale": 1,
+              "colorSpace": "srgb",
+              "exporter": {
+                "name": "@motion-canvas/ffmpeg",
+                "options": {"fastStart": true, "includeAudio": false}
+              }
+            }
+          }
+          EOF
+
+          cat > src/scenes/subtitles.tsx <<'EOF'
+          import {makeScene2D, Rect, Txt} from '@motion-canvas/2d';
+          import {createRef, waitFor, easeInOutSine} from '@motion-canvas/core';
+
+          // Google Font for Myanmar (bundled through Fontsource)
+          import '@fontsource/noto-sans-myanmar/700.css';
+
+          import cues from '../subtitles.json';
+
+          // ---- Style measured from the reference video ----
+          const TEXT_COLOR = '#F9F1A1'; // pale cream-gold
+          const OUTLINE = '#2B1D05';    // dark brown outline
+          const FADE_IN = 0.2;          // seconds
+          const FADE_OUT = 0.3;         // seconds
+          const FONT = '"Noto Sans Myanmar"';
+
+          export default makeScene2D(function* (view) {
+            // Load the font (with the real text so the Myanmar subset is fetched)
+            const allText = cues.map((c: {text: string}) => c.text).join(' ');
+            yield document.fonts.load(`700 64px ${FONT}`, allText);
+            yield document.fonts.ready;
+
+            const label = createRef<Txt>();
+            view.add(
+              <Rect width={'100%'} height={'100%'} fill={'#000000'}>
+                <Txt
+                  ref={label}
+                  text={''}
+                  opacity={0}
+                  y={400}
+                  width={1700}
+                  textWrap
+                  textAlign={'center'}
+                  fontFamily={FONT}
+                  fontWeight={700}
+                  fontSize={64}
+                  lineHeight={100}
+                  fill={TEXT_COLOR}
+                  stroke={OUTLINE}
+                  lineWidth={7}
+                  strokeFirst
+                  shadowColor={'rgba(0,0,0,0.85)'}
+                  shadowBlur={10}
+                  shadowOffset={[3, 4]}
+                />
+              </Rect>,
+            );
+
+            let now = 0;
+            for (const cue of cues as {start: number; end: number; text: string}[]) {
+              if (cue.start > now) {
+                yield* waitFor(cue.start - now);
+                now = cue.start;
+              }
+              label().text(cue.text);
+              const hold = Math.max(0, cue.end - cue.start - FADE_IN - FADE_OUT);
+              yield* label().opacity(1, FADE_IN, easeInOutSine);
+              yield* waitFor(hold);
+              yield* label().opacity(0, FADE_OUT, easeInOutSine);
+              now = cue.start + FADE_IN + hold + FADE_OUT;
+            }
+            yield* waitFor(1);
+          });
+          EOF
+
+      - name: Convert SRT to JSON
+        run: |
+          python3 - <<'PY'
+          import re, json, os
+          raw = open(os.environ['SRT'], encoding='utf-8-sig').read().replace('\r', '')
+          def ts(s):
+              h, m, r = s.split(':'); sec, ms = r.split(',')
+              return int(h)*3600 + int(m)*60 + int(sec) + int(ms)/1000
+          cues = []
+          for block in re.split(r'\n\s*\n', raw.strip()):
+              lines = block.strip().split('\n')
+              if len(lines) < 3: continue
+              m = re.match(r'(\S+)\s*-->\s*(\S+)', lines[1])
+              if not m: continue
+              cues.append({'start': ts(m.group(1)), 'end': ts(m.group(2)),
+                           'text': ' '.join(l.strip() for l in lines[2:])})
+          json.dump(cues, open('mc/src/subtitles.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+          print(len(cues), 'cues, last ends at', cues[-1]['end'], 's')
+          PY
+
+      - name: Install dependencies
+        working-directory: mc
+        run: npm install --no-audit --no-fund
+
+      - name: Write the headless render script
+        working-directory: mc
+        run: |
+          cat > render.mjs <<'EOF'
+          import puppeteer from 'puppeteer';
+          import {createServer} from 'vite';
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const outDir = path.resolve('output');
+          fs.rmSync(outDir, {recursive: true, force: true});
+
+          const server = await createServer({
+            configFile: path.resolve('vite.config.ts'),
+            server: {port: 9000, strictPort: true},
+          });
+          await server.listen();
+          console.log('Vite dev server started');
+
+          const browser = await puppeteer.launch({
+            headless: true,
+            args: ['--no-sandbox', '--disable-setuid-sandbox'],
+          });
+          const page = await browser.newPage();
+          await page.setViewport({width: 1600, height: 900});
+          page.on('console', m => console.log('[browser]', m.text()));
+          page.on('pageerror', e => console.log('[pageerror]', e.message));
+
+          const fail = async msg => {
+            console.error('ERROR: ' + msg);
+            try { await page.screenshot({path: 'debug.png'}); } catch {}
+            await browser.close();
+            await server.close();
+            process.exit(1);
+          };
+
+          await page.goto('http://localhost:9000/', {waitUntil: 'load', timeout: 120000});
+
+          // Open the editor tab that contains the Render button
+          let found = false;
+          for (let i = 0; i < 90 && !found; i++) {
+            found = !!(await page.$('#render'));
+            if (found) break;
+            await page.evaluate(() => {
+              const re = /^(video settings|rendering)$/i;
+              const els = [...document.querySelectorAll('*')];
+              const el = els.find(e => {
+                const label = e.getAttribute('title') || e.getAttribute('aria-label') || '';
+                const text = e.children.length === 0 ? (e.textContent || '').trim() : '';
+                return re.test(label) || re.test(text);
+              });
+              if (el) el.click();
+            });
+            await sleep(1000);
+          }
+          if (!found) await fail('Render button (#render) not found');
+
+          await sleep(3000); // let the scene finish loading (fonts etc.)
+          await (await page.$('#render')).click();
+          try {
+            await page.waitForSelector('#render[data-rendering="true"]', {timeout: 120000});
+          } catch {
+            await fail('Render did not start');
+          }
+          console.log('Render started');
+
+          const tick = setInterval(() => {
+            try {
+              const f = fs.readdirSync(outDir).find(n => n.endsWith('.mp4'));
+              if (f) console.log('... output size', (fs.statSync(path.join(outDir, f)).size / 1e6).toFixed(1), 'MB');
+            } catch {}
+          }, 30000);
+
+          await page.waitForSelector('#render:not([data-rendering="true"])', {timeout: 0});
+          clearInterval(tick);
+          console.log('Render finished, waiting for ffmpeg to close the file...');
+
+          // Wait until the MP4 exists and stops growing
+          let last = -1, stable = 0;
+          for (let i = 0; i < 120 && stable < 5; i++) {
+            await sleep(1000);
+            const f = fs.existsSync(outDir) && fs.readdirSync(outDir).find(n => n.endsWith('.mp4'));
+            const size = f ? fs.statSync(path.join(outDir, f)).size : -1;
+            stable = size > 0 && size === last ? stable + 1 : 0;
+            last = size;
+          }
+          await browser.close();
+          await server.close();
+          if (last <= 0) { console.error('No MP4 produced'); process.exit(1); }
+          console.log('Done. Final size', (last / 1e6).toFixed(1), 'MB');
+          process.exit(0);
+          EOF
+
+      - name: Render the video
+        working-directory: mc
+        run: node render.mjs
+
+      - name: Check the MP4
+        run: |
+          MP4=$(ls mc/output/*.mp4 | head -n 1)
+          cp "$MP4" subtitles.mp4
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate:format=duration -of default=nw=1 subtitles.mp4
+
+      - name: Upload MP4 as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: subtitles-video
+          path: subtitles.mp4
+
+      - name: Publish MP4 as a GitHub Release (easy download on mobile)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "video-${{ github.run_number }}" subtitles.mp4 \
+            --title "Subtitles video #${{ github.run_number }}" \
+            --notes "Rendered with Motion Canvas from ${SRT}"
+
+      - name: Upload debug screenshot (only if something failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: mc/debug.png
+          if-no-files-found: ignore
