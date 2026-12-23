@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radio screen</title>
+<style>
+:root{--bg:#0e1014;--card:#1a1d25;--ink:#f2f3f7;--mut:#8f95a6;--tick:#2b303c;--tick2:#454c5e;--st:#d4163a;--hi:#ff6a85;--lo:#6d0a1f;--d:170px}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow:hidden;background:var(--bg)}
+body{color:var(--ink);font:16px/1.4 Roboto,"Noto Sans","Noto Sans CJK KR","Noto Sans Myanmar",system-ui,sans-serif}
+#stage{width:360px;height:640px;margin:0 auto;display:flex;flex-direction:column}
+header{display:flex;align-items:flex-start;justify-content:space-between;padding:30px 22px 0}
+h1{font-size:34px;line-height:1.05;letter-spacing:-.024em}
+h1 small{display:block;margin-top:6px;font-size:14px;font-weight:500;letter-spacing:0;color:var(--mut)}
+.sw{width:60px;height:34px;border-radius:17px;background:var(--st);padding:3px 3px 3px 29px}
+.sw svg{display:block;width:28px;height:28px;padding:4px;border-radius:50%;background:#fff;stroke:var(--st);stroke-width:2;stroke-linecap:round}
+main{flex:1;display:flex;flex-direction:column;justify-content:center}
+.card{width:290px;margin:0 auto;padding:28px 0 24px;border-radius:28px;background:var(--card);text-align:center}
+.stage{display:flex;align-items:center;justify-content:center;gap:4px}
+.vinyl{position:relative;width:var(--d);height:var(--d)}
+.disc{position:absolute;inset:0;border-radius:50%;box-shadow:0 14px 24px -12px #000,inset 0 0 0 2px #000;
+ background:repeating-radial-gradient(circle,transparent 0 2px,#ffffff0a 2px 3px),conic-gradient(from 25deg,#1a1a1c,#34343a 8%,#151517 17% 50%,#34343a 58%,#1a1a1c 67%,#151517)}
+.lg{--ls:95px;position:absolute;left:50%;top:50%;width:var(--ls);height:var(--ls);margin:-47.5px 0 0 -47.5px;display:flex;flex-direction:column;align-items:center;justify-content:center;border-radius:50%;color:#fff;text-align:center;
+ background:radial-gradient(90% 90% at 25% 15%,var(--hi),transparent 60%),linear-gradient(150deg,var(--hi),var(--st) 50%,var(--lo));box-shadow:0 0 0 4px #ffffffe6,inset 0 -6px 12px #0004}
+.lg b{width:82px;line-height:1.1;font-weight:800;letter-spacing:-.03em}
+.lg small{margin-top:3px;font-size:11px;font-weight:600;opacity:.9}
+.wave{display:flex;align-items:center;gap:3px;height:85px}
+.wave i{width:3px;border-radius:2px;background:var(--st);opacity:.34}
+.names{margin-top:24px;padding:0 14px}
+.names b,.ttl{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.names b{font-size:20px;font-weight:600}
+.names span{font-size:16px;color:var(--mut)}
+.tuner{position:relative;height:50px;margin-top:20px;overflow:hidden;-webkit-mask-image:linear-gradient(90deg,transparent,#000 14% 86%,transparent)}
+#ticks{position:absolute;left:-40px;right:-40px;bottom:6px;height:18px;background:repeating-linear-gradient(90deg,var(--tick) 0 1.5px,transparent 1.5px 8px) bottom/100% 9px no-repeat,repeating-linear-gradient(90deg,var(--tick2) 0 1.5px,transparent 1.5px 40px) bottom/100% 18px no-repeat}
+.needle{position:absolute;left:175px;top:2px;width:10px;height:44px;border-radius:5px;clip-path:polygon(38% 0,62% 0,100% 100%,0 100%);background:linear-gradient(var(--st),var(--lo))}
+footer{display:flex;gap:14px;padding:0 16px 34px}
+.tile{position:relative;width:76px;flex:none;border-radius:22px;background:var(--card)}
+.tile::after{content:"";position:absolute;right:-9px;top:50%;z-index:2;width:18px;height:18px;margin-top:-9px;border-radius:50%;background:var(--bg)}
+.tile .lg{--ls:54px;margin:-27px 0 0 -27px;box-shadow:0 0 0 2px #ffffffe6}
+.pcard{flex:1;min-width:0;border-radius:22px;padding:13px 16px 16px 18px;color:#fff;background:radial-gradient(70% 160% at 78% 125%,var(--hi),transparent 62%),linear-gradient(100deg,var(--lo),var(--st) 62%);box-shadow:0 20px 34px -18px var(--st)}
+.top,.row,.meta{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.ttl{min-width:0;font-size:17px;font-weight:600}
+.eq{display:flex;align-items:flex-end;gap:3px;height:16px}
+.eq i{width:4px;height:16px;border-radius:2px;background:#fff;transform-origin:bottom}
+.row{margin-top:9px;gap:14px}
+.play{display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:50%;background:#fff;color:var(--st)}
+.info{flex:1}
+.meta{margin-bottom:7px;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
+.bar{position:relative;height:5px;border-radius:5px;background:#fff}
+.bar::after{content:"";position:absolute;right:-2px;top:-4.5px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 2px 6px #0006}
+canvas{position:fixed;top:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="stage">
+ <header>
+  <h1>Radio<small>Live broadcast</small></h1>
+  <div class="sw"><svg viewBox="0 0 24 24"><path d="M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9"/></svg></div>
+ </header>
+ <main>
+  <div class="card" data-snow="0">
+   <div class="stage">
+    <span class="wave"></span>
+    <span class="vinyl" data-snow="1"><span class="disc"></span><span class="lg"><b class="name" id="big"></b><small>LIVE</small></span></span>
+    <span class="wave"></span>
+   </div>
+   <div class="names"><b class="name"></b><span>On air now</span></div>
+  </div>
+  <div class="tuner"><div id="ticks"></div><div class="needle"></div></div>
+ </main>
+ <footer>
+  <div class="tile" data-snow="2"><span class="lg"><svg width="24" height="24" viewBox="0 0 24 24" fill="#fff"><path d="M8 5v14l11-7z"/></svg></span></div>
+  <div class="pcard" data-snow="2">
+   <div class="top"><b class="ttl name"></b><span class="eq"><i></i><i></i><i></i></span></div>
+   <div class="row">
+    <span class="play"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4h3.5v16H7zM13.5 4H17v16h-3.5z"/></svg></span>
+    <div class="info"><div class="meta"><span>Live</span><span id="time">0:00</span></div><div class="bar"></div></div>
+   </div>
+  </div>
+ </footer>
+</div>
+<canvas id="snow"></canvas>
+<script>
+const $ = (q) => [...document.querySelectorAll(q)];
+const name = (new URLSearchParams(location.search).get('name') || '').trim().slice(0, 60) || 'Radio';
+$('.name').forEach((e) => e.textContent = name);
+document.querySelector('.sw').setAttribute('aria-label', 'Snow on');
+$('.wave').forEach((w, side) => [.28,.5,.72,.92,.62,.38].forEach((h, k) => {
+  const i = document.createElement('i'); i.style.height = h * 100 + '%'; i.dataset.k = side ? 5 - k : k; w.append(i);
+}));
+const bars = $('.wave i'), eq = $('.eq i'), disc = document.querySelector('.disc'), ticks = document.getElementById('ticks');
+const cv = document.getElementById('snow'), g = cv.getContext('2d'), N = 96, t0 = Date.now();
+let piles = [], flakes = [], last = t0;
+const swing = (t, period) => (1 - Math.cos(Math.PI * t / period)) / 2;
+
+function setup() {
+  const z = Math.min(innerWidth / 360, innerHeight / 640), stage = document.getElementById('stage');
+  stage.style.zoom = z;
+  const big = document.getElementById('big'); let size = 28;
+  big.style.fontSize = size + 'px';
+  while (size > 9 && (big.scrollWidth > big.clientWidth || big.offsetHeight > size * 2.4)) big.style.fontSize = --size + 'px';
+  const s = stage.getBoundingClientRect();
+  cv.width = s.width; cv.height = s.height; cv.style.left = s.left + 'px'; g.setTransform(z, 0, 0, z, 0, 0);
+  piles = $('[data-snow]').map((el) => {
+    const r = el.getBoundingClientRect(), kind = +el.dataset.snow, disk = kind === 1;
+    const left = (r.left - s.left) / z, top = (r.top - s.top) / z, width = r.width / z;
+    const R = disk ? width / 2 : Math.min(26, width / 3);
+    const x = left + (disk ? width * .1 : 3), w = disk ? width * .8 : width - 6;
+    const y = Array.from({ length: N }, (_, i) => {
+      const px = x + w * i / (N - 1), dx = disk ? Math.abs(px - left - R) : Math.max(0, R - Math.min(px - left, left + width - px));
+      return top + R - Math.sqrt(Math.max(0, R * R - dx * dx));
+    });
+    return { kind, x, w, y, max: [9, 6, 7][kind], h: new Float32Array(N) };
+  });
+  flakes = Array.from({ length: 70 }, () => ({ x: Math.random() * 360, y: Math.random() * 640 }));
+}
+
+function land(p, k) {
+  const s = 10 / (p.w / (N - 1)), reach = Math.ceil(s * 2.5);
+  for (let i = Math.max(0, k - reach); i <= Math.min(N - 1, k + reach); i++)
+    p.h[i] += 1.5 * Math.exp(-((i - k) ** 2) / (2 * s * s)) * Math.max(0, 1 - p.h[i] / p.max);
+}
+
+function tick() {
+  const now = Date.now(), t = (now - t0) / 1000, dt = Math.min((now - last) / 1000, .1); last = now;
+  disc.style.transform = `rotate(${t / 7 * 360 % 360}deg)`;
+  bars.forEach((b) => b.style.transform = `scaleY(${.45 + .63 * swing(t + b.dataset.k * .17, .9)})`);
+  eq.forEach((b, i) => b.style.transform = `scaleY(${(.35 + .65 * swing(t + i * .3, .8)) * [1, .75, .55][i]})`);
+  ticks.style.transform = `translateX(${-(t * 6 % 40)}px)`;
+  const s = Math.floor(t), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, two = (n) => String(n).padStart(2, '0');
+  document.getElementById('time').textContent = (h ? h + ':' + two(m) : m) + ':' + two(s % 60);
+
+  g.clearRect(0, 0, 360, 640);
+  g.fillStyle = '#eef4ff';
+  for (const p of piles) {
+    for (let i = 1; i < N - 1; i++) p.h[i] += ((p.h[i - 1] + p.h[i + 1]) / 2 - p.h[i]) * Math.min(.5, 8 * dt);
+    const depth = (i) => { const e = Math.min(1, i / 12, (N - 1 - i) / 12); return p.h[i] * e * e * (3 - 2 * e); };
+    g.beginPath();
+    for (let i = 0; i < N; i++) g.lineTo(p.x + p.w * i / (N - 1), p.y[i] - depth(i));
+    for (let i = N - 1; i >= 0; i--) g.lineTo(p.x + p.w * i / (N - 1), p.y[i] + Math.min(1.5, depth(i)));
+    g.fill();
+  }
+  flakes.forEach((f, n) => {
+    const py = f.y;
+    f.x = (f.x + Math.sin(now / 1800 + n) * 9 * dt + 360) % 360;
+    f.y += (22 + n % 7 * 2) * dt;
+    for (const p of piles) {
+      if (p.kind !== n % 3 || f.x < p.x || f.x > p.x + p.w) continue;
+      const k = Math.round((f.x - p.x) / p.w * (N - 1)), top = p.y[k] - p.h[k];
+      if (py < top && f.y >= top) { land(p, k); f.y = -10; f.x = Math.random() * 360; break; }
+    }
+    if (f.y > 650) { f.y = -10; f.x = Math.random() * 360; }
+    g.globalAlpha = .85; g.beginPath(); g.arc(f.x, f.y, 2.2, 0, 7); g.fill(); g.globalAlpha = 1;
+  });
+}
+
+addEventListener('resize', setup);
+document.fonts.ready.then(() => { setup(); setInterval(tick, 1000 / 15); });
+</script>
+</body>
+</html>

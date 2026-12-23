@@ -1,0 +1,98 @@
+name: Stream M3U8 to YouTube
+
+on:
+  workflow_dispatch:
+    inputs:
+      station_name:
+        description: 'Radio station name (shown on screen in radio mode)'
+        required: false
+        default: 'Radio'
+        type: string
+      m3u8_url:
+        description: 'M3U8 stream URL'
+        required: true
+        type: string
+      youtube_key:
+        description: 'YouTube Live stream key'
+        required: true
+        type: string
+      radio_mode:
+        description: 'Radio mode (audio only from source; sends a vertical 1080x1920 radio screen to YouTube)'
+        required: false
+        default: false
+        type: boolean
+      reencode:
+        description: 'Re-encode to H.264/AAC (enable if copy mode fails or has no audio)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350 # Just under GitHub Actions' 6-hour per-job limit
+
+    steps:
+      - name: Get the radio screen page
+        if: ${{ inputs.radio_mode }}
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install radio screen tools
+        if: ${{ inputs.radio_mode }}
+        run: sudo apt-get install -y xvfb fonts-roboto fonts-noto-core fonts-noto-cjk
+
+      - name: Stream M3U8 to YouTube Live
+        env:
+          M3U8_URL: ${{ inputs.m3u8_url }}
+          YOUTUBE_KEY: ${{ inputs.youtube_key }}
+          RADIO_MODE: ${{ inputs.radio_mode }}
+          REENCODE: ${{ inputs.reencode }}
+          STATION_NAME: ${{ inputs.station_name }}
+        run: |
+          echo "::add-mask::${YOUTUBE_KEY}"
+          RTMP_URL="rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_KEY}"
+
+          if [ "$RADIO_MODE" = "true" ]; then
+            export DISPLAY=:99
+            Xvfb :99 -screen 0 1080x1920x24 -nocursor &
+            sleep 2
+            NAME=$(jq -rn --arg v "$STATION_NAME" '$v|@uri')
+            google-chrome --kiosk --window-position=0,0 --window-size=1080,1920 \
+              --force-device-scale-factor=1 --no-first-run --no-default-browser-check \
+              --disable-features=Translate --user-data-dir=/tmp/chrome \
+              "file://${GITHUB_WORKSPACE}/radio-screen.html?name=${NAME}" > /tmp/chrome.log 2>&1 &
+            CHROME_PID=$!
+            sleep 10
+            kill -0 "$CHROME_PID" || { cat /tmp/chrome.log; exit 1; }
+
+            ffmpeg \
+              -thread_queue_size 512 -f x11grab -draw_mouse 0 -framerate 15 -video_size 1080x1920 -i :99 \
+              -thread_queue_size 512 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -re -i "$M3U8_URL" \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v libx264 -preset veryfast -tune stillimage \
+              -b:v 1200k -maxrate 1500k -bufsize 3000k \
+              -pix_fmt yuv420p -g 30 \
+              -c:a aac -b:a 128k -ar 44100 \
+              -shortest \
+              -f flv "$RTMP_URL"
+          elif [ "$REENCODE" = "true" ]; then
+            ffmpeg \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -re -i "$M3U8_URL" \
+              -c:v libx264 -preset veryfast -b:v 3000k -maxrate 3000k -bufsize 6000k \
+              -pix_fmt yuv420p -g 60 \
+              -c:a aac -b:a 128k -ar 44100 \
+              -f flv "$RTMP_URL"
+          else
+            ffmpeg \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -re -i "$M3U8_URL" \
+              -c:v copy -c:a copy -bsf:a aac_adtstoasc \
+              -f flv "$RTMP_URL"
+          fi
