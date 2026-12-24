@@ -112,6 +112,11 @@ on:
           - mp4
           - ts
           - mkv
+      release_per_chunk:
+        description: 'Release mode: create a separate GitHub Release for each completed recording chunk right after it finishes'
+        required: false
+        default: true
+        type: boolean
       save_destination:
         description: 'Where to save recorded files (Release supports up to 2GB/file; Repo max 100MB/file)'
         required: true
@@ -120,6 +125,16 @@ on:
         options:
           - release
           - repo
+      schedule_enabled:
+        description: 'Enable scheduled window for hour_to_hour mode (auto-continues across 6h limits until end time)'
+        required: false
+        default: false
+        type: boolean
+      schedule_window:
+        description: 'Daily time range in selected timezone (e.g. 5:55AM-9:00PM or 05:55-21:00)'
+        required: false
+        default: '5:55AM-9:00PM'
+        type: string
       timezone:
         description: 'Timezone for timestamps (e.g. UTC, Asia/Yangon)'
         required: false
@@ -133,6 +148,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   record:
@@ -170,8 +186,13 @@ jobs:
           VIDEO_CRF: ${{ inputs.video_crf }}
           AUDIO_BITRATE: ${{ inputs.audio_bitrate }}
           OUT_EXT: ${{ inputs.output_format }}
+          RELEASE_PER_CHUNK: ${{ inputs.release_per_chunk }}
           SAVE_DEST: ${{ inputs.save_destination }}
+          SCHEDULE_ENABLED: ${{ inputs.schedule_enabled }}
+          SCHEDULE_WINDOW: ${{ inputs.schedule_window }}
           TZ_NAME: ${{ inputs.timezone }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPO_FULL: ${{ github.repository }}
           USER_AGENT: ${{ inputs.user_agent }}
         shell: bash
         run: |
@@ -238,6 +259,9 @@ jobs:
           echo "Format:       ${OUT_EXT}"
           echo "Destination:  ${SAVE_DEST}"
           echo "Timezone:     ${TZ}"
+          if [[ "${RECORDING_MODE}" == "hour_to_hour" && "${SCHEDULE_ENABLED}" == "true" ]]; then
+            echo "Schedule:     ${SCHEDULE_WINDOW} (${TZ}) [auto-continue enabled]"
+          fi
 
           # Configure Git identity if saving to repo
           if [[ "${SAVE_DEST}" == "repo" ]]; then
@@ -245,11 +269,11 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           fi
 
-          # Prepare Release tag once per job if saving to release
+          # Prepare Release tag once per job only if grouping all chunks into one release
           RUN_DATE="$(date +%Y-%m-%d)"
           RUN_TS="$(date +%Y-%m-%d_%H-%M-%S)"
           RELEASE_TAG="${SAFE_CHANNEL}-${RUN_DATE}-${GITHUB_RUN_ID}"
-          if [[ "${SAVE_DEST}" == "release" ]]; then
+          if [[ "${SAVE_DEST}" == "release" && "${RELEASE_PER_CHUNK}" != "true" ]]; then
             echo "Creating/ensuring GitHub Release: ${RELEASE_TAG}"
             if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
               RELEASE_NOTES="$(printf 'Automated M3U8 recording\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Copy Source: %s\n- Video Filter: %s\n- Compress: %s (codec=%s, vbitrate=%s, abitrate=%s)\n- Format: %s\n- Timezone: %s\n- Started: %s' \
@@ -385,13 +409,32 @@ jobs:
             echo "Recorded file: ${filename} (${size_mb} MB)"
 
             if [[ "${SAVE_DEST}" == "release" ]]; then
-              echo "Uploading ${filename} to release ${RELEASE_TAG}..."
-              if gh release upload "${RELEASE_TAG}" "${filepath}" --clobber; then
-                rm -f "${filepath}"
-                echo "Uploaded successfully to release."
+              local target_tag="${RELEASE_TAG}"
+              if [[ "${RELEASE_PER_CHUNK}" == "true" ]]; then
+                local stem="${filename%.*}"
+                target_tag="${stem}"
+                local chunk_notes
+                chunk_notes="$(printf 'Automated M3U8 recording chunk\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Copy Source: %s\n- Video Filter: %s\n- Compress: %s (codec=%s, vbitrate=%s, abitrate=%s)\n- Format: %s\n- Timezone: %s\n- File: %s (%s MB)' \
+                  "${RAW_CHANNEL}" "${RECORDING_MODE}" "${QUALITY}" "${COPY_SOURCE}" "${VIDEO_FILTER}" "${COMPRESS_MODE}" "${VIDEO_CODEC}" "${VIDEO_BITRATE:-crf:${VIDEO_CRF}}" "${AUDIO_BITRATE}" "${OUT_EXT}" "${TZ}" "${filename}" "${size_mb}")"
+                echo "Creating release ${target_tag} and uploading ${filename}..."
+                if gh release create "${target_tag}" "${filepath}" \
+                  --title "${RAW_CHANNEL} — ${stem} (${QUALITY})" \
+                  --notes "${chunk_notes}"; then
+                  rm -f "${filepath}"
+                  echo "Released successfully: ${target_tag}"
+                else
+                  echo "::error::Failed to create release ${target_tag} with ${filename}."
+                  return 1
+                fi
               else
-                echo "::error::Failed to upload ${filename} to release."
-                return 1
+                echo "Uploading ${filename} to release ${target_tag}..."
+                if gh release upload "${target_tag}" "${filepath}" --clobber; then
+                  rm -f "${filepath}"
+                  echo "Uploaded successfully to release."
+                else
+                  echo "::error::Failed to upload ${filename} to release."
+                  return 1
+                fi
               fi
             else
               # GitHub hard limit for normal Git push is 100 MB per file
@@ -475,20 +518,146 @@ jobs:
             save_file "${OUT_FILE}" "${DATE_DIR}"
 
           else
-            # hour_to_hour mode: record 1-hour chunks continuously until ~5h45m safe limit
+            # Helper: evaluate schedule_window (e.g. 5:55AM-9:00PM) in the selected timezone
+            check_schedule() {
+              python3 - "$TZ" "$SCHEDULE_WINDOW" << 'PYEOF'
+          import re, sys
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+
+          tz_name, raw_window = sys.argv[1], sys.argv[2].strip()
+          try:
+              tz = ZoneInfo(tz_name)
+          except Exception:
+              tz = ZoneInfo("UTC")
+
+          parts = re.split(r"\s*[-–to]+\s*", raw_window, maxsplit=1, flags=re.IGNORECASE)
+          if len(parts) != 2:
+              print("STATE=invalid")
+              print("SEC=0")
+              sys.exit(0)
+
+          def parse_t(s):
+              s = re.sub(r"\s+", "", s.upper())
+              for fmt in ("%I:%M%p", "%I%p", "%H:%M", "%H"):
+                  try:
+                      return datetime.strptime(s, fmt).time()
+                  except ValueError:
+                      pass
+              return None
+
+          t_start = parse_t(parts[0])
+          t_end = parse_t(parts[1])
+          if t_start is None or t_end is None:
+              print("STATE=invalid")
+              print("SEC=0")
+              sys.exit(0)
+
+          now = datetime.now(tz)
+          start_dt = now.replace(hour=t_start.hour, minute=t_start.minute, second=0, microsecond=0)
+          end_dt = now.replace(hour=t_end.hour, minute=t_end.minute, second=0, microsecond=0)
+
+          if t_end <= t_start:
+              # Overnight window (e.g. 10:00PM-6:00AM)
+              if now.time() >= t_start:
+                  end_dt += timedelta(days=1)
+              elif now.time() < t_end:
+                  start_dt -= timedelta(days=1)
+              else:
+                  # Daytime gap between end_dt and start_dt
+                  pass
+
+          if now < start_dt:
+              print("STATE=before")
+              print(f"SEC={int((start_dt - now).total_seconds())}")
+          elif now < end_dt:
+              print("STATE=inside")
+              print(f"SEC={int((end_dt - now).total_seconds())}")
+          else:
+              print("STATE=after")
+              print("SEC=0")
+          PYEOF
+            }
+
+            # Helper: trigger a continuation run of this exact workflow with identical inputs
+            trigger_next_run() {
+              # Extract workflow filename from github.workflow_ref (e.g. owner/repo/.github/workflows/record-m3u8.yml@refs/heads/main)
+              local wf_file
+              wf_file="$(echo "${WORKFLOW_REF}" | sed -E 's#^[^/]+/[^/]+/\.github/workflows/([^@]+)@.*#\1#')"
+              if [[ -z "${wf_file}" || "${wf_file}" == "${WORKFLOW_REF}" ]]; then
+                wf_file="record-m3u8.yml"
+              fi
+
+              echo "=== Triggering continuation run of ${wf_file} on branch ${GITHUB_REF_NAME} ==="
+              gh workflow run "${wf_file}"                 --repo "${REPO_FULL}"                 --ref "${GITHUB_REF_NAME}"                 -f m3u8_url="${M3U8_URL}"                 -f channel_name="${RAW_CHANNEL}"                 -f quality="${QUALITY}"                 -f recording_mode="${RECORDING_MODE}"                 -f duration_value="${DURATION_VALUE}"                 -f duration_unit="${DURATION_UNIT}"                 -f copy_source="${COPY_SOURCE}"                 -f video_filter="${VIDEO_FILTER}"                 -f compress_mode="${COMPRESS_MODE}"                 -f video_codec="${VIDEO_CODEC}"                 -f video_bitrate="${VIDEO_BITRATE}"                 -f video_crf="${VIDEO_CRF}"                 -f audio_bitrate="${AUDIO_BITRATE}"                 -f output_format="${OUT_EXT}"                 -f release_per_chunk="${RELEASE_PER_CHUNK}" -f save_destination="${SAVE_DEST}"                 -f schedule_enabled="${SCHEDULE_ENABLED}"                 -f schedule_window="${SCHEDULE_WINDOW}"                 -f timezone="${TZ_NAME}"                 -f user_agent="${USER_AGENT}"
+            }
+
+            NEED_CONTINUE=0
             CHUNK_NUM=1
+
+            # If scheduled window is active, wait until start_time (or stop if past end_time)
+            if [[ "${SCHEDULE_ENABLED}" == "true" ]]; then
+              while true; do
+                SCHED_OUT="$(check_schedule)"
+                SCHED_STATE="$(echo "${SCHED_OUT}" | awk -F= '/^STATE=/{print $2}')"
+                SCHED_SEC="$(echo "${SCHED_OUT}" | awk -F= '/^SEC=/{print $2}')"
+
+                if [[ "${SCHED_STATE}" == "invalid" ]]; then
+                  echo "::error::Invalid schedule_window '${SCHEDULE_WINDOW}'. Use format like '5:55AM-9:00PM' or '05:55-21:00'."
+                  exit 1
+                elif [[ "${SCHED_STATE}" == "after" ]]; then
+                  echo "Current time in ${TZ} is past the scheduled window (${SCHEDULE_WINDOW}). Stopping without recording."
+                  exit 0
+                elif [[ "${SCHED_STATE}" == "inside" ]]; then
+                  echo "Inside scheduled window ${SCHEDULE_WINDOW} (${TZ}); ~${SCHED_SEC}s remaining."
+                  break
+                else
+                  NOW="$(date +%s)"
+                  JOB_REM=$((SAFE_STOP_EPOCH - NOW))
+                  if (( JOB_REM < 60 )); then
+                    echo "Still before schedule start (${SCHED_SEC}s left) and approaching 6h job limit. Triggering next run to continue waiting."
+                    trigger_next_run
+                    exit 0
+                  fi
+                  SLEEP_FOR=$((SCHED_SEC < JOB_REM ? SCHED_SEC : JOB_REM))
+                  echo "Before scheduled start (${SCHEDULE_WINDOW} ${TZ}). Waiting ${SLEEP_FOR}s..."
+                  sleep "${SLEEP_FOR}"
+                fi
+              done
+            fi
+
+            # hour_to_hour loop: record 1-hour chunks continuously until ~5h45m safe limit (or schedule_end)
             while true; do
               NOW="$(date +%s)"
               REMAINING=$((SAFE_STOP_EPOCH - NOW))
               if (( REMAINING < 30 )); then
-                echo "Approaching GitHub Actions 6-hour limit. Stopping cleanly after $((CHUNK_NUM - 1)) chunk(s)."
+                echo "Approaching GitHub Actions 6-hour limit after $((CHUNK_NUM - 1)) chunk(s)."
+                if [[ "${SCHEDULE_ENABLED}" == "true" ]]; then
+                  SCHED_OUT="$(check_schedule)"
+                  SCHED_STATE="$(echo "${SCHED_OUT}" | awk -F= '/^STATE=/{print $2}')"
+                  if [[ "${SCHED_STATE}" == "inside" ]]; then
+                    NEED_CONTINUE=1
+                  fi
+                fi
                 break
               fi
 
-              if (( REMAINING < 3600 )); then
+              CHUNK_SECONDS=3600
+              if (( REMAINING < CHUNK_SECONDS )); then
                 CHUNK_SECONDS="${REMAINING}"
-              else
-                CHUNK_SECONDS=3600
+              fi
+
+              if [[ "${SCHEDULE_ENABLED}" == "true" ]]; then
+                SCHED_OUT="$(check_schedule)"
+                SCHED_STATE="$(echo "${SCHED_OUT}" | awk -F= '/^STATE=/{print $2}')"
+                SCHED_SEC="$(echo "${SCHED_OUT}" | awk -F= '/^SEC=/{print $2}')"
+                if [[ "${SCHED_STATE}" != "inside" || "${SCHED_SEC}" -lt 15 ]]; then
+                  echo "Scheduled window (${SCHEDULE_WINDOW} ${TZ}) ended. Stopping cleanly."
+                  break
+                fi
+                if (( SCHED_SEC < CHUNK_SECONDS )); then
+                  CHUNK_SECONDS="${SCHED_SEC}"
+                fi
               fi
 
               DATE_DIR="$(date +%Y-%m-%d)"
@@ -505,18 +674,16 @@ jobs:
                 UA_FFMPEG+=(-user_agent "${USER_AGENT}")
               fi
 
-              ffmpeg -y -hide_banner -loglevel warning \
-                "${UA_FFMPEG[@]}" \
-                -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
-                -i "${STREAM_URL}" \
-                -t "${CHUNK_SECONDS}" \
-                "${CODEC_ARGS[@]}" \
-                "${OUT_FILE}" || echo "::warning::Chunk #${CHUNK_NUM} ended early; saving partial file if present."
+              ffmpeg -y -hide_banner -loglevel warning                 "${UA_FFMPEG[@]}"                 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5                 -i "${STREAM_URL}"                 -t "${CHUNK_SECONDS}"                 "${CODEC_ARGS[@]}"                 "${OUT_FILE}" || echo "::warning::Chunk #${CHUNK_NUM} ended early; saving partial file if present."
 
               save_file "${OUT_FILE}" "${DATE_DIR}" || echo "::warning::Could not save chunk #${CHUNK_NUM}."
 
               CHUNK_NUM=$((CHUNK_NUM + 1))
             done
+
+            if (( NEED_CONTINUE == 1 )); then
+              trigger_next_run
+            fi
           fi
 
           echo "=== Recording job finished ==="
