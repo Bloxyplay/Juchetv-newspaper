@@ -4,7 +4,7 @@
 const REPO = "Bloxyplay/Juchetv-newspaper";
 const VIDEO = /\.(ts|mp4|mkv|webm|mov|m4v|flv)$/i;
 
-module.exports = async (req, res) => {
+export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
 
   const headers = {
@@ -58,4 +58,4 @@ module.exports = async (req, res) => {
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
-};
+}
