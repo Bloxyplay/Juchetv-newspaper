@@ -1,0 +1,398 @@
+name: Record M3U8 Stream
+
+on:
+  workflow_dispatch:
+    inputs:
+      m3u8_url:
+        description: 'M3U8 stream URL'
+        required: true
+        type: string
+      channel_name:
+        description: 'Channel name (used for folder, filename, and release tag)'
+        required: true
+        type: string
+      quality:
+        description: 'Stream quality (hour_to_hour mode is capped at 720p)'
+        required: true
+        default: '720p'
+        type: choice
+        options:
+          - best
+          - 1080p
+          - 720p
+          - 480p
+          - 360p
+          - 240p
+          - audio_only
+      recording_mode:
+        description: 'Single duration OR continuous hour-to-hour (until ~6h limit, max 720p)'
+        required: true
+        default: 'single'
+        type: choice
+        options:
+          - single
+          - hour_to_hour
+      duration_value:
+        description: 'Duration number (used only for single mode, e.g. 30 or 2)'
+        required: false
+        default: '30'
+        type: string
+      duration_unit:
+        description: 'Duration unit (used only for single mode)'
+        required: false
+        default: 'minutes'
+        type: choice
+        options:
+          - minutes
+          - hours
+      video_filter:
+        description: 'Video filter: none (copy), deinterlace (yadif/bwdif), or interlace (tff/bff re-encode)'
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - yadif
+          - bwdif
+          - interlace_tff
+          - interlace_bff
+          - tinterlace_tff
+          - tinterlace_bff
+      output_format:
+        description: 'Output container format'
+        required: false
+        default: 'mp4'
+        type: choice
+        options:
+          - mp4
+          - ts
+          - mkv
+      save_destination:
+        description: 'Where to save recorded files (Release supports up to 2GB/file; Repo max 100MB/file)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - repo
+      timezone:
+        description: 'Timezone for timestamps (e.g. UTC, Asia/Yangon)'
+        required: false
+        default: 'UTC'
+        type: string
+      user_agent:
+        description: 'Optional custom User-Agent header for protected streams'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    # GitHub Actions hard job limit is 360 minutes (6 hours).
+    # Leave a small buffer so the last segment finishes uploading cleanly.
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install dependencies (ffmpeg, yt-dlp, jq)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq python3-pip
+          python3 -m pip install -q --upgrade yt-dlp
+
+      - name: Record stream and save output
+        env:
+          GH_TOKEN: ${{ github.token }}
+          M3U8_URL: ${{ inputs.m3u8_url }}
+          RAW_CHANNEL: ${{ inputs.channel_name }}
+          REQ_QUALITY: ${{ inputs.quality }}
+          RECORDING_MODE: ${{ inputs.recording_mode }}
+          DURATION_VALUE: ${{ inputs.duration_value }}
+          DURATION_UNIT: ${{ inputs.duration_unit }}
+          VIDEO_FILTER: ${{ inputs.video_filter }}
+          OUT_EXT: ${{ inputs.output_format }}
+          SAVE_DEST: ${{ inputs.save_destination }}
+          TZ_NAME: ${{ inputs.timezone }}
+          USER_AGENT: ${{ inputs.user_agent }}
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          # Configure timezone
+          export TZ="${TZ_NAME:-UTC}"
+          if ! date +%Z >/dev/null 2>&1; then
+            echo "::warning::Invalid timezone '${TZ_NAME}', falling back to UTC."
+            export TZ="UTC"
+          fi
+
+          # Sanitize channel name for safe folders, filenames, and release tags
+          SAFE_CHANNEL="$(echo "${RAW_CHANNEL}" | tr '[:space:]' '_' | sed 's/[^a-zA-Z0-9._-]//g' | sed 's/__*/_/g' | sed 's/^[-._]*//;s/[-._]*$//')"
+          if [[ -z "${SAFE_CHANNEL}" ]]; then
+            SAFE_CHANNEL="stream"
+          fi
+
+          # Enforce 720p maximum in hour_to_hour mode
+          QUALITY="${REQ_QUALITY}"
+          if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
+            case "${QUALITY}" in
+              best|1080p)
+                echo "::warning::hour_to_hour mode only allows 720p or lower. Downgrading '${QUALITY}' to '720p'."
+                QUALITY="720p"
+                ;;
+            esac
+          fi
+
+          # Cannot apply video filter to audio-only
+          if [[ "${QUALITY}" == "audio_only" && "${VIDEO_FILTER}" != "none" ]]; then
+            echo "::warning::Video filter ignored for audio_only mode."
+            VIDEO_FILTER="none"
+          fi
+
+          echo "=== Recording Configuration ==="
+          echo "Channel:      ${SAFE_CHANNEL}"
+          echo "Mode:         ${RECORDING_MODE}"
+          echo "Quality:      ${QUALITY}"
+          echo "Video Filter: ${VIDEO_FILTER}"
+          echo "Format:       ${OUT_EXT}"
+          echo "Destination:  ${SAVE_DEST}"
+          echo "Timezone:     ${TZ}"
+
+          # Configure Git identity if saving to repo
+          if [[ "${SAVE_DEST}" == "repo" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          fi
+
+          # Prepare Release tag once per job if saving to release
+          RUN_DATE="$(date +%Y-%m-%d)"
+          RUN_TS="$(date +%Y-%m-%d_%H-%M-%S)"
+          RELEASE_TAG="${SAFE_CHANNEL}-${RUN_DATE}-${GITHUB_RUN_ID}"
+          if [[ "${SAVE_DEST}" == "release" ]]; then
+            echo "Creating/ensuring GitHub Release: ${RELEASE_TAG}"
+            if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+              RELEASE_NOTES="$(printf 'Automated M3U8 recording\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Video Filter: %s\n- Format: %s\n- Timezone: %s\n- Started: %s' \
+                "${RAW_CHANNEL}" "${RECORDING_MODE}" "${QUALITY}" "${VIDEO_FILTER}" "${OUT_EXT}" "${TZ}" "${RUN_TS}")"
+              gh release create "${RELEASE_TAG}" \
+                --title "${RAW_CHANNEL} — ${RUN_DATE} (${QUALITY})" \
+                --notes "${RELEASE_NOTES}"
+            fi
+          fi
+
+          # Resolve direct stream URL for the requested quality using yt-dlp (with fallback to raw URL + ffprobe)
+          resolve_stream_url() {
+            local url="$1"
+            local qual="$2"
+            local ua_args=()
+            if [[ -n "${USER_AGENT}" ]]; then
+              ua_args+=(--user-agent "${USER_AGENT}")
+            fi
+
+            local fmt=""
+            case "${qual}" in
+              best)       fmt="best" ;;
+              1080p)      fmt="best[height<=1080]/best" ;;
+              720p)       fmt="best[height<=720]/best" ;;
+              480p)       fmt="best[height<=480]/best" ;;
+              360p)       fmt="best[height<=360]/best" ;;
+              240p)       fmt="best[height<=240]/best" ;;
+              audio_only) fmt="bestaudio/best" ;;
+            esac
+
+            local resolved=""
+            resolved="$(yt-dlp "${ua_args[@]}" -f "${fmt}" -g "${url}" 2>/dev/null | head -n 1 || true)"
+            if [[ -n "${resolved}" ]]; then
+              echo "${resolved}"
+            else
+              echo "${url}"
+            fi
+          }
+
+          # Build ffmpeg codec/filter flags
+          build_ffmpeg_args() {
+            local args=()
+            if [[ "${QUALITY}" == "audio_only" ]]; then
+              args+=(-vn -c:a copy)
+            elif [[ "${VIDEO_FILTER}" == "yadif" ]]; then
+              args+=(-vf "yadif=0:-1:0" -c:v libx264 -preset veryfast -crf 23 -c:a copy)
+            elif [[ "${VIDEO_FILTER}" == "bwdif" ]]; then
+              args+=(-vf "bwdif=0:-1:0" -c:v libx264 -preset veryfast -crf 23 -c:a copy)
+            elif [[ "${VIDEO_FILTER}" == "interlace_tff" ]]; then
+              args+=(-vf "interlace=scan=tff:lowpass=complex" -c:v libx264 -preset veryfast -crf 23 -flags +ildct+ilme -x264-params "tff=1" -c:a copy)
+            elif [[ "${VIDEO_FILTER}" == "interlace_bff" ]]; then
+              args+=(-vf "interlace=scan=bff:lowpass=complex" -c:v libx264 -preset veryfast -crf 23 -flags +ildct+ilme -x264-params "bff=1" -c:a copy)
+            elif [[ "${VIDEO_FILTER}" == "tinterlace_tff" ]]; then
+              args+=(-vf "tinterlace=interleave_top" -c:v libx264 -preset veryfast -crf 23 -flags +ildct+ilme -x264-params "tff=1" -c:a copy)
+            elif [[ "${VIDEO_FILTER}" == "tinterlace_bff" ]]; then
+              args+=(-vf "tinterlace=interleave_bottom" -c:v libx264 -preset veryfast -crf 23 -flags +ildct+ilme -x264-params "bff=1" -c:a copy)
+            else
+              args+=(-c copy)
+            fi
+
+            if [[ "${OUT_EXT}" == "mp4" ]]; then
+              args+=(-movflags +faststart)
+            fi
+            printf '%s\n' "${args[@]}"
+          }
+
+          # Save/upload a single recorded file
+          save_file() {
+            local filepath="$1"
+            local date_dir="$2"
+            local filename
+            filename="$(basename "${filepath}")"
+
+            if [[ ! -s "${filepath}" ]]; then
+              echo "::warning::Skipping empty file: ${filename}"
+              return 1
+            fi
+
+            local size_bytes
+            size_bytes="$(stat -c%s "${filepath}")"
+            local size_mb
+            size_mb="$((size_bytes / 1024 / 1024))"
+            echo "Recorded file: ${filename} (${size_mb} MB)"
+
+            if [[ "${SAVE_DEST}" == "release" ]]; then
+              echo "Uploading ${filename} to release ${RELEASE_TAG}..."
+              if gh release upload "${RELEASE_TAG}" "${filepath}" --clobber; then
+                rm -f "${filepath}"
+                echo "Uploaded successfully to release."
+              else
+                echo "::error::Failed to upload ${filename} to release."
+                return 1
+              fi
+            else
+              # GitHub hard limit for normal Git push is 100 MB per file
+              if (( size_bytes > 99 * 1024 * 1024 )); then
+                echo "::error::${filename} is ${size_mb} MB, which exceeds GitHub's 100 MB repo file limit. Use 'release' destination, lower quality, or shorter duration."
+                return 1
+              fi
+
+              local target_dir="recordings/${SAFE_CHANNEL}/${date_dir}"
+              mkdir -p "${target_dir}"
+              mv "${filepath}" "${target_dir}/${filename}"
+
+              git add "${target_dir}/${filename}"
+              if git commit -m "Record ${SAFE_CHANNEL} (${QUALITY}) - ${filename}"; then
+                local pushed=0
+                for attempt in 1 2 3; do
+                  if git push; then
+                    pushed=1
+                    break
+                  fi
+                  echo "Push conflict on attempt ${attempt}, pulling with rebase..."
+                  git pull --rebase origin "${GITHUB_REF_NAME}" || true
+                  sleep 2
+                done
+                if [[ "${pushed}" -ne 1 ]]; then
+                  echo "::error::Failed to push ${filename} to repository."
+                  return 1
+                fi
+                echo "Committed and pushed to ${target_dir}/${filename}"
+              fi
+            fi
+          }
+
+          # Compute time bounds
+          JOB_START="$(date +%s)"
+          # 5 hours 45 minutes safe stop epoch (leaves 10 min buffer before 355m timeout / 360m hard limit)
+          SAFE_STOP_EPOCH=$((JOB_START + 345 * 60))
+
+          mkdir -p /tmp/m3u8_work
+
+          if [[ "${RECORDING_MODE}" == "single" ]]; then
+            # Validate duration_value is a positive integer
+            if ! [[ "${DURATION_VALUE}" =~ ^[0-9]+$ ]] || (( DURATION_VALUE <= 0 )); then
+              echo "::error::Invalid duration_value '${DURATION_VALUE}'. Must be a positive integer."
+              exit 1
+            fi
+
+            if [[ "${DURATION_UNIT}" == "hours" ]]; then
+              TARGET_SECONDS=$((DURATION_VALUE * 3600))
+            else
+              TARGET_SECONDS=$((DURATION_VALUE * 60))
+            fi
+
+            MAX_SECONDS=$((345 * 60))
+            if (( TARGET_SECONDS > MAX_SECONDS )); then
+              echo "::warning::Requested duration exceeds safe 5h45m limit. Capping to 5h45m."
+              TARGET_SECONDS="${MAX_SECONDS}"
+            fi
+
+            DATE_DIR="$(date +%Y-%m-%d)"
+            TS="$(date +%Y-%m-%d_%H-%M-%S)"
+            OUT_FILE="/tmp/m3u8_work/${SAFE_CHANNEL}_${TS}_${QUALITY}.${OUT_EXT}"
+
+            STREAM_URL="$(resolve_stream_url "${M3U8_URL}" "${QUALITY}")"
+            echo "Resolved stream URL ready. Recording for ${TARGET_SECONDS}s..."
+
+            mapfile -t CODEC_ARGS < <(build_ffmpeg_args)
+            UA_FFMPEG=()
+            if [[ -n "${USER_AGENT}" ]]; then
+              UA_FFMPEG+=(-user_agent "${USER_AGENT}")
+            fi
+
+            ffmpeg -y -hide_banner -loglevel warning \
+              "${UA_FFMPEG[@]}" \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -i "${STREAM_URL}" \
+              -t "${TARGET_SECONDS}" \
+              "${CODEC_ARGS[@]}" \
+              "${OUT_FILE}" || echo "::warning::ffmpeg exited with non-zero status; attempting to save partial recording."
+
+            save_file "${OUT_FILE}" "${DATE_DIR}"
+
+          else
+            # hour_to_hour mode: record 1-hour chunks continuously until ~5h45m safe limit
+            CHUNK_NUM=1
+            while true; do
+              NOW="$(date +%s)"
+              REMAINING=$((SAFE_STOP_EPOCH - NOW))
+              if (( REMAINING < 30 )); then
+                echo "Approaching GitHub Actions 6-hour limit. Stopping cleanly after $((CHUNK_NUM - 1)) chunk(s)."
+                break
+              fi
+
+              if (( REMAINING < 3600 )); then
+                CHUNK_SECONDS="${REMAINING}"
+              else
+                CHUNK_SECONDS=3600
+              fi
+
+              DATE_DIR="$(date +%Y-%m-%d)"
+              TS="$(date +%Y-%m-%d_%H-%M-%S)"
+              PART_TAG="$(printf 'part%02d' "${CHUNK_NUM}")"
+              OUT_FILE="/tmp/m3u8_work/${SAFE_CHANNEL}_${TS}_${QUALITY}_${PART_TAG}.${OUT_EXT}"
+
+              echo "=== Starting chunk #${CHUNK_NUM} (${CHUNK_SECONDS}s) ==="
+              STREAM_URL="$(resolve_stream_url "${M3U8_URL}" "${QUALITY}")"
+
+              mapfile -t CODEC_ARGS < <(build_ffmpeg_args)
+              UA_FFMPEG=()
+              if [[ -n "${USER_AGENT}" ]]; then
+                UA_FFMPEG+=(-user_agent "${USER_AGENT}")
+              fi
+
+              ffmpeg -y -hide_banner -loglevel warning \
+                "${UA_FFMPEG[@]}" \
+                -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+                -i "${STREAM_URL}" \
+                -t "${CHUNK_SECONDS}" \
+                "${CODEC_ARGS[@]}" \
+                "${OUT_FILE}" || echo "::warning::Chunk #${CHUNK_NUM} ended early; saving partial file if present."
+
+              save_file "${OUT_FILE}" "${DATE_DIR}" || echo "::warning::Could not save chunk #${CHUNK_NUM}."
+
+              CHUNK_NUM=$((CHUNK_NUM + 1))
+            done
+          fi
+
+          echo "=== Recording job finished ==="
