@@ -131,14 +131,14 @@ on:
         default: false
         type: boolean
       schedule_window:
-        description: 'Daily time range in selected timezone (e.g. 5:55AM-9:00PM or 05:55-21:00)'
+        description: 'Set hour-to-hour run time in Myanmar/Burmese Time (or chosen timezone), e.g. 5:55AM-9:00PM'
         required: false
         default: '5:55AM-9:00PM'
         type: string
       timezone:
-        description: 'Timezone for timestamps (e.g. UTC, Asia/Yangon)'
+        description: 'Timezone for schedule & timestamps (default: Asia/Yangon / Myanmar Time; e.g. UTC, Asia/Bangkok)'
         required: false
-        default: 'UTC'
+        default: 'Asia/Yangon'
         type: string
       user_agent:
         description: 'Optional custom User-Agent header for protected streams'
@@ -199,7 +199,7 @@ jobs:
           set -uo pipefail
 
           # Configure timezone
-          export TZ="${TZ_NAME:-UTC}"
+          export TZ="${TZ_NAME:-Asia/Yangon}"
           if ! date +%Z >/dev/null 2>&1; then
             echo "::warning::Invalid timezone '${TZ_NAME}', falling back to UTC."
             export TZ="UTC"
@@ -273,6 +273,9 @@ jobs:
           RUN_DATE="$(date +%Y-%m-%d)"
           RUN_TS="$(date +%Y-%m-%d_%H-%M-%S)"
           RELEASE_TAG="${SAFE_CHANNEL}-${RUN_DATE}-${GITHUB_RUN_ID}"
+          if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
+            RELEASE_TAG="${SAFE_CHANNEL}-hour_to_hour-${RUN_DATE}-${GITHUB_RUN_ID}"
+          fi
           if [[ "${SAVE_DEST}" == "release" && "${RELEASE_PER_CHUNK}" != "true" ]]; then
             echo "Creating/ensuring GitHub Release: ${RELEASE_TAG}"
             if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
@@ -413,12 +416,19 @@ jobs:
               if [[ "${RELEASE_PER_CHUNK}" == "true" ]]; then
                 local stem="${filename%.*}"
                 target_tag="${stem}"
+                if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
+                  target_tag="${SAFE_CHANNEL}-hour_to_hour-${date_dir}-${stem#${SAFE_CHANNEL}_}"
+                fi
                 local chunk_notes
                 chunk_notes="$(printf 'Automated M3U8 recording chunk\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Copy Source: %s\n- Video Filter: %s\n- Compress: %s (codec=%s, vbitrate=%s, abitrate=%s)\n- Format: %s\n- Timezone: %s\n- File: %s (%s MB)' \
                   "${RAW_CHANNEL}" "${RECORDING_MODE}" "${QUALITY}" "${COPY_SOURCE}" "${VIDEO_FILTER}" "${COMPRESS_MODE}" "${VIDEO_CODEC}" "${VIDEO_BITRATE:-crf:${VIDEO_CRF}}" "${AUDIO_BITRATE}" "${OUT_EXT}" "${TZ}" "${filename}" "${size_mb}")"
                 echo "Creating release ${target_tag} and uploading ${filename}..."
+                local rel_title="${RAW_CHANNEL} — ${stem} (${QUALITY})"
+                if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
+                  rel_title="${RAW_CHANNEL}/hour_to_hour/${date_dir} — ${stem} (${QUALITY})"
+                fi
                 if gh release create "${target_tag}" "${filepath}" \
-                  --title "${RAW_CHANNEL} — ${stem} (${QUALITY})" \
+                  --title "${rel_title}" \
                   --notes "${chunk_notes}"; then
                   rm -f "${filepath}"
                   echo "Released successfully: ${target_tag}"
@@ -444,27 +454,34 @@ jobs:
               fi
 
               local target_dir="recordings/${SAFE_CHANNEL}/${date_dir}"
+              if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
+                target_dir="recordings/${SAFE_CHANNEL}/hour_to_hour/${date_dir}"
+              fi
               mkdir -p "${target_dir}"
               mv "${filepath}" "${target_dir}/${filename}"
 
-              git add "${target_dir}/${filename}"
-              if git commit -m "Record ${SAFE_CHANNEL} (${QUALITY}) - ${filename}"; then
-                local pushed=0
-                for attempt in 1 2 3; do
-                  if git push; then
-                    pushed=1
-                    break
+              # Lock git operations so background uploads in hour_to_hour mode never collide on .git/index.lock
+              (
+                flock -x 9
+                git add "${target_dir}/${filename}"
+                if git commit -m "Record ${SAFE_CHANNEL} (${QUALITY}) - ${filename}"; then
+                  pushed=0
+                  for attempt in 1 2 3; do
+                    if git push; then
+                      pushed=1
+                      break
+                    fi
+                    echo "Push conflict on attempt ${attempt}, pulling with rebase..."
+                    git pull --rebase origin "${GITHUB_REF_NAME}" || true
+                    sleep 2
+                  done
+                  if [[ "${pushed}" -ne 1 ]]; then
+                    echo "::error::Failed to push ${filename} to repository."
+                    exit 1
                   fi
-                  echo "Push conflict on attempt ${attempt}, pulling with rebase..."
-                  git pull --rebase origin "${GITHUB_REF_NAME}" || true
-                  sleep 2
-                done
-                if [[ "${pushed}" -ne 1 ]]; then
-                  echo "::error::Failed to push ${filename} to repository."
-                  return 1
+                  echo "Committed and pushed to ${target_dir}/${filename}"
                 fi
-                echo "Committed and pushed to ${target_dir}/${filename}"
-              fi
+              ) 9>/tmp/m3u8_git.lock
             fi
           }
 
@@ -594,6 +611,7 @@ jobs:
 
             NEED_CONTINUE=0
             CHUNK_NUM=1
+            UPLOAD_PIDS=()
 
             # If scheduled window is active, wait until start_time (or stop if past end_time)
             if [[ "${SCHEDULE_ENABLED}" == "true" ]]; then
@@ -676,10 +694,24 @@ jobs:
 
               ffmpeg -y -hide_banner -loglevel warning                 "${UA_FFMPEG[@]}"                 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5                 -i "${STREAM_URL}"                 -t "${CHUNK_SECONDS}"                 "${CODEC_ARGS[@]}"                 "${OUT_FILE}" || echo "::warning::Chunk #${CHUNK_NUM} ended early; saving partial file if present."
 
-              save_file "${OUT_FILE}" "${DATE_DIR}" || echo "::warning::Could not save chunk #${CHUNK_NUM}."
+              # Upload/commit completed chunk in the background so the next chunk starts immediately with no gap
+              (
+                save_file "${OUT_FILE}" "${DATE_DIR}" || echo "::warning::Could not save chunk #${CHUNK_NUM}."
+              ) &
+              UPLOAD_PIDS+=("$!")
+              echo "Started background upload for chunk #${CHUNK_NUM} (PID $!). Immediately moving to next chunk..."
 
               CHUNK_NUM=$((CHUNK_NUM + 1))
             done
+
+            # Wait for any in-flight background uploads before exiting (or before the next run finishes)
+            if (( ${#UPLOAD_PIDS[@]} > 0 )); then
+              echo "Waiting for ${#UPLOAD_PIDS[@]} background upload(s) to finish..."
+              for pid in "${UPLOAD_PIDS[@]}"; do
+                wait "${pid}" || echo "::warning::Background upload PID ${pid} finished with non-zero status."
+              done
+              echo "All background uploads completed."
+            fi
 
             if (( NEED_CONTINUE == 1 )); then
               trigger_next_run
