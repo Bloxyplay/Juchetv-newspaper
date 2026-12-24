@@ -4,6 +4,9 @@
 const REPO = "Bloxyplay/Juchetv-newspaper";
 const VIDEO = /\.(ts|mp4|mkv|webm|mov|m4v|flv)$/i;
 
+const botName = (login) =>
+  login === "github-actions[bot]" ? "Juche TV Recorder" : login || "unknown";
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
 
@@ -37,7 +40,7 @@ export default async function handler(req, res) {
             name: release.name || release.tag_name,
             file: asset.name,
             description: release.body || "",
-            added_by: asset.uploader?.login || release.author?.login || "unknown",
+            added_by: botName(asset.uploader?.login || release.author?.login),
             is_bot: (asset.uploader || release.author)?.type === "Bot",
             added_at: asset.created_at,
             size_bytes: asset.size,
