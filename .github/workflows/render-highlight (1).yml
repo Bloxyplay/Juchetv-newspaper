@@ -11,6 +11,16 @@ on:
         description: 'YouTube Live stream key'
         required: true
         type: string
+      radio_mode:
+        description: 'Radio mode (audio only from source; sends video placeholder to YouTube)'
+        required: false
+        default: false
+        type: boolean
+      show_kctv_notice:
+        description: 'In radio mode, show the Burmese KCTV sports/music notice on screen'
+        required: false
+        default: false
+        type: boolean
       reencode:
         description: 'Re-encode to H.264/AAC (enable if copy mode fails or has no audio)'
         required: false
@@ -24,20 +34,125 @@ jobs:
 
     steps:
       - name: Install FFmpeg
+        env:
+          RADIO_MODE: ${{ inputs.radio_mode }}
+          SHOW_KCTV_NOTICE: ${{ inputs.show_kctv_notice }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          if [ "$RADIO_MODE" = "true" ] && [ "$SHOW_KCTV_NOTICE" = "true" ]; then
+            sudo apt-get install -y ffmpeg librsvg2-bin fonts-noto-core
+          else
+            sudo apt-get install -y ffmpeg
+          fi
 
       - name: Stream M3U8 to YouTube Live
         env:
           M3U8_URL: ${{ inputs.m3u8_url }}
           YOUTUBE_KEY: ${{ inputs.youtube_key }}
+          RADIO_MODE: ${{ inputs.radio_mode }}
+          SHOW_KCTV_NOTICE: ${{ inputs.show_kctv_notice }}
           REENCODE: ${{ inputs.reencode }}
         run: |
           echo "::add-mask::${YOUTUBE_KEY}"
           RTMP_URL="rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_KEY}"
 
-          if [ "$REENCODE" = "true" ]; then
+          if [ "$RADIO_MODE" = "true" ] && [ "$SHOW_KCTV_NOTICE" = "true" ]; then
+            cat << 'EOF' > notice.svg
+          <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+            <defs>
+              <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#090d16"/>
+                <stop offset="50%" stop-color="#111827"/>
+                <stop offset="100%" stop-color="#0a0f1c"/>
+              </linearGradient>
+              <radialGradient id="glowGold" cx="50%" cy="18%" r="45%">
+                <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.16"/>
+                <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+              </radialGradient>
+              <radialGradient id="glowBlue" cx="50%" cy="88%" r="48%">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.14"/>
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+              </radialGradient>
+              <linearGradient id="topBar" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#d97706"/>
+                <stop offset="50%" stop-color="#fbbf24"/>
+                <stop offset="100%" stop-color="#d97706"/>
+              </linearGradient>
+              <linearGradient id="divider" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#334155" stop-opacity="0"/>
+                <stop offset="50%" stop-color="#64748b" stop-opacity="0.7"/>
+                <stop offset="100%" stop-color="#334155" stop-opacity="0"/>
+              </linearGradient>
+              <clipPath id="cardClip">
+                <rect x="76" y="64" width="1128" height="592" rx="28"/>
+              </clipPath>
+            </defs>
+
+            <!-- Background -->
+            <rect width="1280" height="720" fill="url(#bg)"/>
+            <rect width="1280" height="720" fill="url(#glowGold)"/>
+            <rect width="1280" height="720" fill="url(#glowBlue)"/>
+
+            <!-- Subtle broadcast frame -->
+            <rect x="76" y="64" width="1128" height="592" rx="28" fill="#131a2a" fill-opacity="0.92" stroke="#28354d" stroke-width="2"/>
+            <rect x="76" y="64" width="1128" height="6" fill="url(#topBar)" clip-path="url(#cardClip)"/>
+
+            <!-- Corner broadcast ticks -->
+            <path d="M 40 60 L 40 36 L 64 36" fill="none" stroke="#475569" stroke-width="2" stroke-opacity="0.5"/>
+            <path d="M 1240 60 L 1240 36 L 1216 36" fill="none" stroke="#475569" stroke-width="2" stroke-opacity="0.5"/>
+            <path d="M 40 660 L 40 684 L 64 684" fill="none" stroke="#475569" stroke-width="2" stroke-opacity="0.5"/>
+            <path d="M 1240 660 L 1240 684 L 1216 684" fill="none" stroke="#475569" stroke-width="2" stroke-opacity="0.5"/>
+
+            <!-- Status pill badge -->
+            <rect x="490" y="122" width="300" height="54" rx="27" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.5"/>
+            <circle cx="534" cy="149" r="6" fill="#fbbf24"/>
+            <text x="652" y="159" text-anchor="middle" font-family="Noto Sans Myanmar" font-size="26" font-weight="bold" fill="#fcd34d">အသိပေးချက်</text>
+
+            <!-- Main Burmese notice -->
+            <text x="640" y="255" text-anchor="middle" font-family="Noto Sans Myanmar" font-size="30" font-weight="bold" fill="#f8fafc">ကိုရီးယားဗဟိုရုပ်မြင်သံကြားတွင် နိုင်ငံခြားအားကစားပွဲ</text>
+            <text x="640" y="318" text-anchor="middle" font-family="Noto Sans Myanmar" font-size="30" font-weight="bold" fill="#f8fafc">တိုက်ရိုက်မှတ်တမ်းတင် ထုတ်လွှင့်နေပါသဖြင့်</text>
+            <text x="640" y="384" text-anchor="middle" font-family="Noto Sans Myanmar" font-size="28" fill="#cbd5e1">လက်ရှိတွင် ဤတိုက်ရိုက်ထုတ်လွှင့်မှုကို ပြသနိုင်ခြင်း မရှိသေးပါ။</text>
+
+            <!-- Divider -->
+            <rect x="240" y="438" width="800" height="2" fill="url(#divider)"/>
+
+            <!-- Music listening banner -->
+            <rect x="136" y="476" width="1008" height="122" rx="20" fill="#0f172a" stroke="#1e3a5f" stroke-width="1.5"/>
+            <!-- Minimal audio equalizer icon -->
+            <rect x="614" y="505" width="6" height="14" rx="3" fill="#38bdf8"/>
+            <rect x="626" y="497" width="6" height="22" rx="3" fill="#7dd3fc"/>
+            <rect x="638" y="492" width="6" height="27" rx="3" fill="#38bdf8"/>
+            <rect x="650" y="500" width="6" height="19" rx="3" fill="#7dd3fc"/>
+            <rect x="662" y="507" width="6" height="12" rx="3" fill="#38bdf8"/>
+            <text x="640" y="564" text-anchor="middle" font-family="Noto Sans Myanmar" font-size="23" fill="#bae6fd">တေးသီချင်းများကို နားဆင်ရင်း စောင့်ဆိုင်းပေးကြပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။</text>
+          </svg>
+          EOF
+            rsvg-convert -w 1280 -h 720 notice.svg -o notice.png
+
+            ffmpeg \
+              -loop 1 -framerate 15 -re -i notice.png \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -re -i "$M3U8_URL" \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v libx264 -preset veryfast -tune stillimage \
+              -b:v 250k -maxrate 250k -bufsize 500k \
+              -pix_fmt yuv420p -g 30 \
+              -c:a aac -b:a 128k -ar 44100 \
+              -shortest \
+              -f flv "$RTMP_URL"
+          elif [ "$RADIO_MODE" = "true" ]; then
+            ffmpeg \
+              -re -f lavfi -i color=c=black:s=640x360:r=15 \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -re -i "$M3U8_URL" \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v libx264 -preset veryfast -tune stillimage \
+              -b:v 150k -maxrate 150k -bufsize 300k \
+              -pix_fmt yuv420p -g 30 \
+              -c:a aac -b:a 128k -ar 44100 \
+              -shortest \
+              -f flv "$RTMP_URL"
+          elif [ "$REENCODE" = "true" ]; then
             ffmpeg \
               -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
               -re -i "$M3U8_URL" \
@@ -52,4 +167,3 @@ jobs:
               -c:v copy -c:a copy -bsf:a aac_adtstoasc \
               -f flv "$RTMP_URL"
           fi
-          
