@@ -45,6 +45,11 @@ on:
         options:
           - minutes
           - hours
+      copy_source:
+        description: 'Force direct source stream copy (-c copy); skips all filters and compression'
+        required: false
+        default: false
+        type: boolean
       video_filter:
         description: 'Video filter: none (copy), deinterlace (yadif/bwdif), or interlace (tff/bff re-encode)'
         required: false
@@ -58,6 +63,46 @@ on:
           - interlace_bff
           - tinterlace_tff
           - tinterlace_bff
+      compress_mode:
+        description: 'Compression mode (none = copy unless video_filter is set)'
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - video
+          - audio
+          - both
+      video_codec:
+        description: 'Video codec when compressing or filtering video'
+        required: false
+        default: 'libx264'
+        type: choice
+        options:
+          - libx264
+          - libx265
+      video_bitrate:
+        description: 'Target video bitrate (e.g. 1500k, 800k, 2M). Blank = use CRF'
+        required: false
+        default: ''
+        type: string
+      video_crf:
+        description: 'Video CRF quality when video_bitrate is blank (higher = smaller, 23 std, 28 small)'
+        required: false
+        default: '26'
+        type: string
+      audio_bitrate:
+        description: 'AAC audio bitrate when compress_mode is audio or both'
+        required: false
+        default: '128k'
+        type: choice
+        options:
+          - 192k
+          - 128k
+          - 96k
+          - 64k
+          - 48k
+          - 32k
       output_format:
         description: 'Output container format'
         required: false
@@ -117,7 +162,13 @@ jobs:
           RECORDING_MODE: ${{ inputs.recording_mode }}
           DURATION_VALUE: ${{ inputs.duration_value }}
           DURATION_UNIT: ${{ inputs.duration_unit }}
+          COPY_SOURCE: ${{ inputs.copy_source }}
           VIDEO_FILTER: ${{ inputs.video_filter }}
+          COMPRESS_MODE: ${{ inputs.compress_mode }}
+          VIDEO_CODEC: ${{ inputs.video_codec }}
+          VIDEO_BITRATE: ${{ inputs.video_bitrate }}
+          VIDEO_CRF: ${{ inputs.video_crf }}
+          AUDIO_BITRATE: ${{ inputs.audio_bitrate }}
           OUT_EXT: ${{ inputs.output_format }}
           SAVE_DEST: ${{ inputs.save_destination }}
           TZ_NAME: ${{ inputs.timezone }}
@@ -160,7 +211,30 @@ jobs:
           echo "Channel:      ${SAFE_CHANNEL}"
           echo "Mode:         ${RECORDING_MODE}"
           echo "Quality:      ${QUALITY}"
-          echo "Video Filter: ${VIDEO_FILTER}"
+          # Validate audio_only with video compression
+          if [[ "${QUALITY}" == "audio_only" && "${COMPRESS_MODE}" == "video" ]]; then
+            echo "::warning::compress_mode=video ignored for audio_only; switching to none."
+            COMPRESS_MODE="none"
+          elif [[ "${QUALITY}" == "audio_only" && "${COMPRESS_MODE}" == "both" ]]; then
+            echo "::warning::audio_only selected; compressing audio only."
+            COMPRESS_MODE="audio"
+          fi
+
+          # Validate video_crf if provided
+          if [[ -n "${VIDEO_CRF}" ]] && ! [[ "${VIDEO_CRF}" =~ ^[0-9]+$ ]]; then
+            echo "::warning::Invalid video_crf '${VIDEO_CRF}', defaulting to 26."
+            VIDEO_CRF="26"
+          fi
+
+          if [[ "${COPY_SOURCE}" == "true" ]]; then
+            echo "::notice::copy_source enabled — forcing direct stream copy (-c copy); skipping video_filter and compression."
+            VIDEO_FILTER="none"
+            COMPRESS_MODE="none"
+          fi
+
+          echo "Copy Source:  ${COPY_SOURCE}"
+          echo "Video Filter: ${VIDEO_FILTER}" 
+          echo "Compress:     ${COMPRESS_MODE} (vcodec=${VIDEO_CODEC}, vbitrate=${VIDEO_BITRATE:-crf:${VIDEO_CRF}}, abitrate=${AUDIO_BITRATE})" 
           echo "Format:       ${OUT_EXT}"
           echo "Destination:  ${SAVE_DEST}"
           echo "Timezone:     ${TZ}"
@@ -178,8 +252,8 @@ jobs:
           if [[ "${SAVE_DEST}" == "release" ]]; then
             echo "Creating/ensuring GitHub Release: ${RELEASE_TAG}"
             if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-              RELEASE_NOTES="$(printf 'Automated M3U8 recording\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Video Filter: %s\n- Format: %s\n- Timezone: %s\n- Started: %s' \
-                "${RAW_CHANNEL}" "${RECORDING_MODE}" "${QUALITY}" "${VIDEO_FILTER}" "${OUT_EXT}" "${TZ}" "${RUN_TS}")"
+              RELEASE_NOTES="$(printf 'Automated M3U8 recording\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Copy Source: %s\n- Video Filter: %s\n- Compress: %s (codec=%s, vbitrate=%s, abitrate=%s)\n- Format: %s\n- Timezone: %s\n- Started: %s' \
+                "${RAW_CHANNEL}" "${RECORDING_MODE}" "${QUALITY}" "${COPY_SOURCE}" "${VIDEO_FILTER}" "${COMPRESS_MODE}" "${VIDEO_CODEC}" "${VIDEO_BITRATE:-crf:${VIDEO_CRF}}" "${AUDIO_BITRATE}" "${OUT_EXT}" "${TZ}" "${RUN_TS}")"
               gh release create "${RELEASE_TAG}" \
                 --title "${RAW_CHANNEL} — ${RUN_DATE} (${QUALITY})" \
                 --notes "${RELEASE_NOTES}"
@@ -218,22 +292,72 @@ jobs:
           # Build ffmpeg codec/filter flags
           build_ffmpeg_args() {
             local args=()
+            local need_vencode=0
+            local need_aencode=0
+
+            if [[ "${COPY_SOURCE}" != "true" ]]; then
+              if [[ "${QUALITY}" != "audio_only" ]]; then
+                if [[ "${VIDEO_FILTER}" != "none" || "${COMPRESS_MODE}" == "video" || "${COMPRESS_MODE}" == "both" ]]; then
+                  need_vencode=1
+                fi
+              fi
+
+              if [[ "${COMPRESS_MODE}" == "audio" || "${COMPRESS_MODE}" == "both" ]]; then
+                need_aencode=1
+              fi
+            fi
+
+            # Video args
             if [[ "${QUALITY}" == "audio_only" ]]; then
-              args+=(-vn -c:a copy)
-            elif [[ "${VIDEO_FILTER}" == "yadif" ]]; then
-              args+=(-vf "yadif=0:-1:0" -c:v libx264 -preset veryfast -crf 23 -c:a copy)
-            elif [[ "${VIDEO_FILTER}" == "bwdif" ]]; then
-              args+=(-vf "bwdif=0:-1:0" -c:v libx264 -preset veryfast -crf 23 -c:a copy)
-            elif [[ "${VIDEO_FILTER}" == "interlace_tff" ]]; then
-              args+=(-vf "interlace=scan=tff:lowpass=complex" -c:v libx264 -preset veryfast -crf 23 -flags +ildct+ilme -x264-params "tff=1" -c:a copy)
-            elif [[ "${VIDEO_FILTER}" == "interlace_bff" ]]; then
-              args+=(-vf "interlace=scan=bff:lowpass=complex" -c:v libx264 -preset veryfast -crf 23 -flags +ildct+ilme -x264-params "bff=1" -c:a copy)
-            elif [[ "${VIDEO_FILTER}" == "tinterlace_tff" ]]; then
-              args+=(-vf "tinterlace=interleave_top" -c:v libx264 -preset veryfast -crf 23 -flags +ildct+ilme -x264-params "tff=1" -c:a copy)
-            elif [[ "${VIDEO_FILTER}" == "tinterlace_bff" ]]; then
-              args+=(-vf "tinterlace=interleave_bottom" -c:v libx264 -preset veryfast -crf 23 -flags +ildct+ilme -x264-params "bff=1" -c:a copy)
+              args+=(-vn)
+            elif (( need_vencode == 1 )); then
+              case "${VIDEO_FILTER}" in
+                yadif)          args+=(-vf "yadif=0:-1:0") ;;
+                bwdif)          args+=(-vf "bwdif=0:-1:0") ;;
+                interlace_tff)  args+=(-vf "interlace=scan=tff:lowpass=complex") ;;
+                interlace_bff)  args+=(-vf "interlace=scan=bff:lowpass=complex") ;;
+                tinterlace_tff) args+=(-vf "tinterlace=interleave_top") ;;
+                tinterlace_bff) args+=(-vf "tinterlace=interleave_bottom") ;;
+              esac
+
+              args+=(-c:v "${VIDEO_CODEC}" -preset veryfast)
+
+              if [[ -n "${VIDEO_BITRATE}" ]]; then
+                args+=(-b:v "${VIDEO_BITRATE}")
+              else
+                local crf_val="${VIDEO_CRF:-26}"
+                if [[ "${COMPRESS_MODE}" != "video" && "${COMPRESS_MODE}" != "both" ]]; then
+                  crf_val="23"
+                fi
+                args+=(-crf "${crf_val}")
+              fi
+
+              # Interlaced encoding flags for interlace/tinterlace filters
+              case "${VIDEO_FILTER}" in
+                interlace_tff|tinterlace_tff)
+                  if [[ "${VIDEO_CODEC}" == "libx264" ]]; then
+                    args+=(-flags +ildct+ilme -x264-params "tff=1")
+                  else
+                    args+=(-x265-params "interlace=tff")
+                  fi
+                  ;;
+                interlace_bff|tinterlace_bff)
+                  if [[ "${VIDEO_CODEC}" == "libx264" ]]; then
+                    args+=(-flags +ildct+ilme -x264-params "bff=1")
+                  else
+                    args+=(-x265-params "interlace=bff")
+                  fi
+                  ;;
+              esac
             else
-              args+=(-c copy)
+              args+=(-c:v copy)
+            fi
+
+            # Audio args
+            if (( need_aencode == 1 )); then
+              args+=(-c:a aac -b:a "${AUDIO_BITRATE}")
+            else
+              args+=(-c:a copy)
             fi
 
             if [[ "${OUT_EXT}" == "mp4" ]]; then
