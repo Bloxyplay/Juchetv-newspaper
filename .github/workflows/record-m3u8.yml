@@ -154,10 +154,12 @@ jobs:
   record:
     runs-on: ubuntu-latest
     # GitHub Actions hard job limit is 360 minutes (6 hours).
-    # Leave a small buffer so the last segment finishes uploading cleanly.
     timeout-minutes: 355
 
     steps:
+      - name: Note job start time
+        run: echo "JOB_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -196,107 +198,89 @@ jobs:
           USER_AGENT: ${{ inputs.user_agent }}
         shell: bash
         run: |
+          # A long recording must survive transient errors, so errexit is off
+          # and failures are handled explicitly.
+          set +e
           set -uo pipefail
 
-          # Configure timezone
           export TZ="${TZ_NAME:-Asia/Yangon}"
           if ! date +%Z >/dev/null 2>&1; then
             echo "::warning::Invalid timezone '${TZ_NAME}', falling back to UTC."
             export TZ="UTC"
           fi
 
-          # Sanitize channel name for safe folders, filenames, and release tags
           SAFE_CHANNEL="$(echo "${RAW_CHANNEL}" | tr '[:space:]' '_' | sed 's/[^a-zA-Z0-9._-]//g' | sed 's/__*/_/g' | sed 's/^[-._]*//;s/[-._]*$//')"
-          if [[ -z "${SAFE_CHANNEL}" ]]; then
-            SAFE_CHANNEL="stream"
-          fi
+          [[ -z "${SAFE_CHANNEL}" ]] && SAFE_CHANNEL="stream"
 
-          # Enforce 720p maximum in hour_to_hour mode
           QUALITY="${REQ_QUALITY}"
-          if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
-            case "${QUALITY}" in
-              best|1080p)
-                echo "::warning::hour_to_hour mode only allows 720p or lower. Downgrading '${QUALITY}' to '720p'."
-                QUALITY="720p"
-                ;;
-            esac
+          if [[ "${RECORDING_MODE}" == "hour_to_hour" && ( "${QUALITY}" == "best" || "${QUALITY}" == "1080p" ) ]]; then
+            echo "::warning::hour_to_hour mode only allows 720p or lower. Downgrading '${QUALITY}' to '720p'."
+            QUALITY="720p"
           fi
 
-          # Cannot apply video filter to audio-only
-          if [[ "${QUALITY}" == "audio_only" && "${VIDEO_FILTER}" != "none" ]]; then
-            echo "::warning::Video filter ignored for audio_only mode."
+          if [[ "${QUALITY}" == "audio_only" ]]; then
             VIDEO_FILTER="none"
+            [[ "${COMPRESS_MODE}" == "video" ]] && COMPRESS_MODE="none"
+            [[ "${COMPRESS_MODE}" == "both" ]] && COMPRESS_MODE="audio"
           fi
 
-          echo "=== Recording Configuration ==="
-          echo "Channel:      ${SAFE_CHANNEL}"
-          echo "Mode:         ${RECORDING_MODE}"
-          echo "Quality:      ${QUALITY}"
-          # Validate audio_only with video compression
-          if [[ "${QUALITY}" == "audio_only" && "${COMPRESS_MODE}" == "video" ]]; then
-            echo "::warning::compress_mode=video ignored for audio_only; switching to none."
-            COMPRESS_MODE="none"
-          elif [[ "${QUALITY}" == "audio_only" && "${COMPRESS_MODE}" == "both" ]]; then
-            echo "::warning::audio_only selected; compressing audio only."
-            COMPRESS_MODE="audio"
-          fi
-
-          # Validate video_crf if provided
           if [[ -n "${VIDEO_CRF}" ]] && ! [[ "${VIDEO_CRF}" =~ ^[0-9]+$ ]]; then
             echo "::warning::Invalid video_crf '${VIDEO_CRF}', defaulting to 26."
             VIDEO_CRF="26"
           fi
 
           if [[ "${COPY_SOURCE}" == "true" ]]; then
-            echo "::notice::copy_source enabled — forcing direct stream copy (-c copy); skipping video_filter and compression."
             VIDEO_FILTER="none"
             COMPRESS_MODE="none"
           fi
 
-          echo "Copy Source:  ${COPY_SOURCE}"
-          echo "Video Filter: ${VIDEO_FILTER}" 
-          echo "Compress:     ${COMPRESS_MODE} (vcodec=${VIDEO_CODEC}, vbitrate=${VIDEO_BITRATE:-crf:${VIDEO_CRF}}, abitrate=${AUDIO_BITRATE})" 
-          echo "Format:       ${OUT_EXT}"
-          echo "Destination:  ${SAVE_DEST}"
-          echo "Timezone:     ${TZ}"
-          if [[ "${RECORDING_MODE}" == "hour_to_hour" && "${SCHEDULE_ENABLED}" == "true" ]]; then
-            echo "Schedule:     ${SCHEDULE_WINDOW} (${TZ}) [auto-continue enabled]"
+          NEED_ENCODE=0
+          [[ "${VIDEO_FILTER}" != "none" || "${COMPRESS_MODE}" != "none" ]] && NEED_ENCODE=1
+
+          echo "=== Recording Configuration ==="
+          echo "Channel: ${SAFE_CHANNEL} | Mode: ${RECORDING_MODE} | Quality: ${QUALITY}"
+          echo "Filter: ${VIDEO_FILTER} | Compress: ${COMPRESS_MODE} | Format: ${OUT_EXT} | Save: ${SAVE_DEST} | TZ: ${TZ}"
+
+          # ---------- Timing ----------
+          JOB_START="${JOB_EPOCH:-$(date +%s)}"
+          SAFE_STOP_EPOCH=$((JOB_START + 330 * 60))   # capture stops here
+          HARD_STOP_EPOCH=$((JOB_START + 346 * 60))   # encoding must finish by here
+          HANDOFF_LEAD=480        # start the next run 8 min early so the two overlap
+          SEGMENT_SECONDS=3600    # length of each saved file
+          STALL_SECONDS=60        # restart ffmpeg if no data arrives for this long
+          POLL_SECONDS=5
+          MAX_ASSET_BYTES=$((1900 * 1024 * 1024))
+
+          WORK=/tmp/m3u8_work
+          CAP_DIR="${WORK}/capture"
+          OUT_DIR="${WORK}/out"
+          FAILED_DIR="${WORK}/failed"
+          SAVED_MARK=/tmp/m3u8_saved
+          mkdir -p "${CAP_DIR}" "${OUT_DIR}" "${FAILED_DIR}"
+
+          UA_FFMPEG=()
+          UA_CURL=()
+          if [[ -n "${USER_AGENT}" ]]; then
+            UA_FFMPEG=(-user_agent "${USER_AGENT}")
+            UA_CURL=(-A "${USER_AGENT}")
           fi
 
-          # Configure Git identity if saving to repo
           if [[ "${SAVE_DEST}" == "repo" ]]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           fi
 
-          # Prepare Release tag once per job only if grouping all chunks into one release
           RUN_DATE="$(date +%Y-%m-%d)"
-          RUN_TS="$(date +%Y-%m-%d_%H-%M-%S)"
           RELEASE_TAG="${SAFE_CHANNEL}-${RUN_DATE}-${GITHUB_RUN_ID}"
           if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
             RELEASE_TAG="${SAFE_CHANNEL}-hour_to_hour-${RUN_DATE}-${GITHUB_RUN_ID}"
           fi
-          if [[ "${SAVE_DEST}" == "release" && "${RELEASE_PER_CHUNK}" != "true" ]]; then
-            echo "Creating/ensuring GitHub Release: ${RELEASE_TAG}"
-            if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-              RELEASE_NOTES="$(printf 'Automated M3U8 recording\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Copy Source: %s\n- Video Filter: %s\n- Compress: %s (codec=%s, vbitrate=%s, abitrate=%s)\n- Format: %s\n- Timezone: %s\n- Started: %s' \
-                "${RAW_CHANNEL}" "${RECORDING_MODE}" "${QUALITY}" "${COPY_SOURCE}" "${VIDEO_FILTER}" "${COMPRESS_MODE}" "${VIDEO_CODEC}" "${VIDEO_BITRATE:-crf:${VIDEO_CRF}}" "${AUDIO_BITRATE}" "${OUT_EXT}" "${TZ}" "${RUN_TS}")"
-              gh release create "${RELEASE_TAG}" \
-                --title "${RAW_CHANNEL} — ${RUN_DATE} (${QUALITY})" \
-                --notes "${RELEASE_NOTES}"
-            fi
-          fi
 
-          # Resolve direct stream URL for the requested quality using yt-dlp (with fallback to raw URL + ffprobe)
+          # ---------- Stream helpers ----------
           resolve_stream_url() {
-            local url="$1"
-            local qual="$2"
+            local url="$1" qual="$2" fmt="" resolved=""
             local ua_args=()
-            if [[ -n "${USER_AGENT}" ]]; then
-              ua_args+=(--user-agent "${USER_AGENT}")
-            fi
-
-            local fmt=""
+            [[ -n "${USER_AGENT}" ]] && ua_args=(--user-agent "${USER_AGENT}")
             case "${qual}" in
               best)       fmt="best" ;;
               1080p)      fmt="best[height<=1080]/best" ;;
@@ -306,38 +290,21 @@ jobs:
               240p)       fmt="best[height<=240]/best" ;;
               audio_only) fmt="bestaudio/best" ;;
             esac
-
-            local resolved=""
-            resolved="$(yt-dlp "${ua_args[@]}" -f "${fmt}" -g "${url}" 2>/dev/null | head -n 1 || true)"
-            if [[ -n "${resolved}" ]]; then
-              echo "${resolved}"
-            else
-              echo "${url}"
-            fi
+            resolved="$(timeout 45 yt-dlp "${ua_args[@]}" -f "${fmt}" -g "${url}" 2>/dev/null | head -n 1)"
+            echo "${resolved:-${url}}"
           }
 
-          # Build ffmpeg codec/filter flags
+          stream_ended() {
+            local body
+            body="$(curl -fsSL --max-time 10 "${UA_CURL[@]}" "$1" 2>/dev/null)"
+            [[ "${body}" == *"#EXT-X-ENDLIST"* ]]
+          }
+
           build_ffmpeg_args() {
             local args=()
-            local need_vencode=0
-            local need_aencode=0
-
-            if [[ "${COPY_SOURCE}" != "true" ]]; then
-              if [[ "${QUALITY}" != "audio_only" ]]; then
-                if [[ "${VIDEO_FILTER}" != "none" || "${COMPRESS_MODE}" == "video" || "${COMPRESS_MODE}" == "both" ]]; then
-                  need_vencode=1
-                fi
-              fi
-
-              if [[ "${COMPRESS_MODE}" == "audio" || "${COMPRESS_MODE}" == "both" ]]; then
-                need_aencode=1
-              fi
-            fi
-
-            # Video args
             if [[ "${QUALITY}" == "audio_only" ]]; then
               args+=(-vn)
-            elif (( need_vencode == 1 )); then
+            elif [[ "${VIDEO_FILTER}" != "none" || "${COMPRESS_MODE}" == "video" || "${COMPRESS_MODE}" == "both" ]]; then
               case "${VIDEO_FILTER}" in
                 yadif)          args+=(-vf "yadif=0:-1:0") ;;
                 bwdif)          args+=(-vf "bwdif=0:-1:0") ;;
@@ -355,201 +322,196 @@ jobs:
 
               if [[ -n "${VIDEO_BITRATE}" ]]; then
                 args+=(-b:v "${VIDEO_BITRATE}")
+              elif [[ "${COMPRESS_MODE}" == "video" || "${COMPRESS_MODE}" == "both" ]]; then
+                args+=(-crf "${VIDEO_CRF:-26}")
               else
-                local crf_val="${VIDEO_CRF:-26}"
-                if [[ "${COMPRESS_MODE}" != "video" && "${COMPRESS_MODE}" != "both" ]]; then
-                  crf_val="23"
-                fi
-                args+=(-crf "${crf_val}")
+                args+=(-crf 23)
               fi
 
-              # Interlaced encoding flags for interlace/tinterlace filters
               case "${VIDEO_FILTER}" in
                 interlace_tff|tinterlace_tff)
                   if [[ "${VIDEO_CODEC}" == "libx264" ]]; then
                     args+=(-flags +ildct+ilme -x264-params "tff=1")
                   else
                     args+=(-x265-params "interlace=tff")
-                  fi
-                  ;;
+                  fi ;;
                 interlace_bff|tinterlace_bff)
                   if [[ "${VIDEO_CODEC}" == "libx264" ]]; then
                     args+=(-flags +ildct+ilme -x264-params "bff=1")
                   else
                     args+=(-x265-params "interlace=bff")
-                  fi
-                  ;;
+                  fi ;;
               esac
             else
               args+=(-c:v copy)
             fi
 
-            # Audio args
-            if (( need_aencode == 1 )); then
-              args+=(-c:a aac -b:a "${AUDIO_BITRATE}")
+            if [[ "${COMPRESS_MODE}" == "audio" || "${COMPRESS_MODE}" == "both" ]]; then
+              # aresample keeps audio in sync across small gaps in the source
+              args+=(-af aresample=async=1 -c:a aac -b:a "${AUDIO_BITRATE}")
             else
               args+=(-c:a copy)
             fi
 
-            if [[ "${OUT_EXT}" == "mp4" ]]; then
-              args+=(-movflags +faststart)
-            fi
+            [[ "${OUT_EXT}" == "mp4" ]] && args+=(-movflags +faststart)
             printf '%s\n' "${args[@]}"
           }
 
-          # Save/upload a single recorded file
+          # ---------- Saving ----------
+          upload_to_release() {
+            local tag="$1" file="$2" title="$3" notes="$4" attempt
+            for attempt in 1 2 3; do
+              if gh release view "${tag}" >/dev/null 2>&1; then
+                gh release upload "${tag}" "${file}" --clobber && return 0
+              else
+                gh release create "${tag}" "${file}" --title "${title}" --notes "${notes}" && return 0
+              fi
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
+
           save_file() {
-            local filepath="$1"
-            local date_dir="$2"
-            local filename
+            local filepath="$1" date_dir="$2" filename stem size_bytes size_mb
             filename="$(basename "${filepath}")"
-
-            if [[ ! -s "${filepath}" ]]; then
-              echo "::warning::Skipping empty file: ${filename}"
-              return 1
-            fi
-
-            local size_bytes
+            stem="${filename%.*}"
             size_bytes="$(stat -c%s "${filepath}")"
-            local size_mb
-            size_mb="$((size_bytes / 1024 / 1024))"
+            size_mb=$((size_bytes / 1048576))
             echo "Recorded file: ${filename} (${size_mb} MB)"
 
             if [[ "${SAVE_DEST}" == "release" ]]; then
-              local target_tag="${RELEASE_TAG}"
+              local tag="${RELEASE_TAG}"
+              local title="${RAW_CHANNEL} — ${RUN_DATE} (${QUALITY})"
+              local notes="Automated M3U8 recording"
               if [[ "${RELEASE_PER_CHUNK}" == "true" ]]; then
-                local stem="${filename%.*}"
-                target_tag="${stem}"
+                tag="${stem}"
+                title="${RAW_CHANNEL} — ${stem} (${QUALITY})"
                 if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
-                  target_tag="${SAFE_CHANNEL}-hour_to_hour-${date_dir}-${stem#${SAFE_CHANNEL}_}"
+                  tag="${SAFE_CHANNEL}-hour_to_hour-${date_dir}-${stem#"${SAFE_CHANNEL}"_}"
+                  title="${RAW_CHANNEL}/hour_to_hour/${date_dir} — ${stem} (${QUALITY})"
                 fi
-                local chunk_notes
-                chunk_notes="$(printf 'Automated M3U8 recording chunk\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Copy Source: %s\n- Video Filter: %s\n- Compress: %s (codec=%s, vbitrate=%s, abitrate=%s)\n- Format: %s\n- Timezone: %s\n- File: %s (%s MB)' \
-                  "${RAW_CHANNEL}" "${RECORDING_MODE}" "${QUALITY}" "${COPY_SOURCE}" "${VIDEO_FILTER}" "${COMPRESS_MODE}" "${VIDEO_CODEC}" "${VIDEO_BITRATE:-crf:${VIDEO_CRF}}" "${AUDIO_BITRATE}" "${OUT_EXT}" "${TZ}" "${filename}" "${size_mb}")"
-                echo "Creating release ${target_tag} and uploading ${filename}..."
-                local rel_title="${RAW_CHANNEL} — ${stem} (${QUALITY})"
-                if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
-                  rel_title="${RAW_CHANNEL}/hour_to_hour/${date_dir} — ${stem} (${QUALITY})"
-                fi
-                if gh release create "${target_tag}" "${filepath}" \
-                  --title "${rel_title}" \
-                  --notes "${chunk_notes}"; then
-                  rm -f "${filepath}" "${filepath}".*
-                  echo "Released and removed local file from runner: ${target_tag}"
-                else
-                  echo "::error::Failed to create release ${target_tag} with ${filename}."
-                  return 1
-                fi
-              else
-                echo "Uploading ${filename} to release ${target_tag}..."
-                if gh release upload "${target_tag}" "${filepath}" --clobber; then
-                  rm -f "${filepath}" "${filepath}".*
-                  echo "Uploaded and removed local file from runner."
-                else
-                  echo "::error::Failed to upload ${filename} to release."
-                  return 1
-                fi
+                notes="$(printf 'Automated M3U8 recording chunk\n- Channel: %s\n- Mode: %s\n- Quality: %s\n- Video Filter: %s\n- Compress: %s\n- Timezone: %s\n- File: %s (%s MB)' \
+                  "${RAW_CHANNEL}" "${RECORDING_MODE}" "${QUALITY}" "${VIDEO_FILTER}" "${COMPRESS_MODE}" "${TZ}" "${filename}" "${size_mb}")"
               fi
-            else
-              # GitHub hard limit for normal Git push is 100 MB per file
-              if (( size_bytes > 99 * 1024 * 1024 )); then
-                echo "::error::${filename} is ${size_mb} MB, which exceeds GitHub's 100 MB repo file limit. Use 'release' destination, lower quality, or shorter duration."
+              if ! upload_to_release "${tag}" "${filepath}" "${title}" "${notes}"; then
+                echo "::error::Failed to upload ${filename}."
                 return 1
               fi
-
-              local target_dir="recordings/${SAFE_CHANNEL}/${date_dir}"
-              if [[ "${RECORDING_MODE}" == "hour_to_hour" ]]; then
-                target_dir="recordings/${SAFE_CHANNEL}/hour_to_hour/${date_dir}"
-              fi
-              mkdir -p "${target_dir}"
-              mv "${filepath}" "${target_dir}/${filename}"
-
-              # Lock git operations so background uploads in hour_to_hour mode never collide on .git/index.lock
-              (
-                flock -x 9
-                git add "${target_dir}/${filename}"
-                if git commit -m "Record ${SAFE_CHANNEL} (${QUALITY}) - ${filename}"; then
-                  pushed=0
-                  for attempt in 1 2 3; do
-                    if git push; then
-                      pushed=1
-                      break
-                    fi
-                    echo "Push conflict on attempt ${attempt}, pulling with rebase..."
-                    git pull --rebase origin "${GITHUB_REF_NAME}" || true
-                    sleep 2
-                  done
-                  if [[ "${pushed}" -ne 1 ]]; then
-                    echo "::error::Failed to push ${filename} to repository."
-                    exit 1
-                  fi
-                  # Remove local copy from the Actions runner after push succeeds (keeps remote repo intact)
-                  git update-index --skip-worktree "${target_dir}/${filename}" 2>/dev/null || true
-                  rm -f "${target_dir}/${filename}" "${filepath}" "${filepath}".*
-                  echo "Committed, pushed, and removed local copy from runner: ${target_dir}/${filename}"
-                fi
-              ) 9>/tmp/m3u8_git.lock
+              rm -f "${filepath}"
+              touch "${SAVED_MARK}"
+              return 0
             fi
+
+            if (( size_bytes > 99 * 1048576 )); then
+              echo "::error::${filename} is ${size_mb} MB, over the 100 MB repo limit. It will be kept as a run artifact."
+              return 1
+            fi
+            local target_dir="recordings/${SAFE_CHANNEL}/${date_dir}"
+            [[ "${RECORDING_MODE}" == "hour_to_hour" ]] && target_dir="recordings/${SAFE_CHANNEL}/hour_to_hour/${date_dir}"
+            mkdir -p "${target_dir}"
+            cp "${filepath}" "${target_dir}/${filename}"
+            git add "${target_dir}/${filename}" && git commit -q -m "Record ${SAFE_CHANNEL} (${QUALITY}) - ${filename}" || return 1
+            local attempt
+            for attempt in 1 2 3; do
+              if git push -q; then
+                git update-index --skip-worktree "${target_dir}/${filename}" 2>/dev/null
+                rm -f "${target_dir}/${filename}" "${filepath}"
+                touch "${SAVED_MARK}"
+                return 0
+              fi
+              git pull -q --rebase origin "${GITHUB_REF_NAME}" || git rebase --abort
+              sleep 5
+            done
+            echo "::error::Failed to push ${filename}."
+            return 1
           }
 
-          # Compute time bounds
-          JOB_START="$(date +%s)"
-          # 5 hours 45 minutes safe stop epoch (leaves 10 min buffer before 355m timeout / 360m hard limit)
-          SAFE_STOP_EPOCH=$((JOB_START + 345 * 60))
+          # Split anything over the release asset limit instead of losing it
+          publish_file() {
+            local file="$1" date_dir="$2" size dur pieces piece base ext
+            size="$(stat -c%s "${file}")"
+            if [[ "${SAVE_DEST}" == "release" ]] && (( size > MAX_ASSET_BYTES )); then
+              base="${file%.*}"
+              ext="${file##*.}"
+              dur="$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "${file}")"
+              dur="${dur%.*}"
+              [[ "${dur}" =~ ^[0-9]+$ ]] || dur="${SEGMENT_SECONDS}"
+              pieces=$((size / (MAX_ASSET_BYTES * 8 / 10) + 1))
+              if ffmpeg -nostdin -hide_banner -loglevel warning -i "${file}" -c copy \
+                   -f segment -segment_time $((dur / pieces + 1)) -reset_timestamps 1 "${base}_piece%02d.${ext}"; then
+                rm -f "${file}"
+                for piece in "${base}"_piece*."${ext}"; do
+                  save_file "${piece}" "${date_dir}" || mv "${piece}" "${FAILED_DIR}/"
+                done
+                return 0
+              fi
+              rm -f "${base}"_piece*."${ext}"
+            fi
+            save_file "${file}" "${date_dir}" || mv "${file}" "${FAILED_DIR}/"
+          }
 
-          mkdir -p /tmp/m3u8_work
+          # Turn one finished raw .ts into the requested output, then publish it
+          process_chunk() {
+            local raw="$1" part="$2" base rest date_dir out budget pending encoded=0
+            local faststart=()
+            base="$(basename "${raw}" .ts)"
+            rest="${base#"${SAFE_CHANNEL}"_}"
+            date_dir="${rest:0:10}"
+            out="${OUT_DIR}/${base}_$(printf 'part%02d' "${part}").${OUT_EXT}"
+            [[ "${OUT_EXT}" == "mp4" ]] && faststart=(-movflags +faststart)
 
-          if [[ "${RECORDING_MODE}" == "single" ]]; then
-            # Validate duration_value is a positive integer
-            if ! [[ "${DURATION_VALUE}" =~ ^[0-9]+$ ]] || (( DURATION_VALUE <= 0 )); then
-              echo "::error::Invalid duration_value '${DURATION_VALUE}'. Must be a positive integer."
-              exit 1
+            if (( NEED_ENCODE == 1 )); then
+              # Keep back enough time to save every file still waiting in the queue
+              pending="$(find "${CAP_DIR}" -name '*.ts' | wc -l)"
+              budget=$((HARD_STOP_EPOCH - $(date +%s) - 120 - 120 * pending))
+              if (( budget > 60 )) && timeout -k 10 "${budget}" nice -n 10 \
+                   ffmpeg -y -nostdin -hide_banner -loglevel warning -fflags +genpts -i "${raw}" "${CODEC_ARGS[@]}" "${out}"; then
+                encoded=1
+                rm -f "${raw}"
+              else
+                echo "::warning::Could not encode part ${part}; saving it in source quality instead."
+                rm -f "${out}"
+              fi
             fi
 
-            if [[ "${DURATION_UNIT}" == "hours" ]]; then
-              TARGET_SECONDS=$((DURATION_VALUE * 3600))
-            else
-              TARGET_SECONDS=$((DURATION_VALUE * 60))
+            if (( encoded == 0 )); then
+              if [[ "${OUT_EXT}" == "ts" ]]; then
+                mv "${raw}" "${out}"
+              elif ffmpeg -y -nostdin -hide_banner -loglevel warning -fflags +genpts -i "${raw}" -c copy "${faststart[@]}" "${out}"; then
+                rm -f "${raw}"
+              else
+                rm -f "${out}"
+                out="${out%.*}.ts"
+                mv "${raw}" "${out}"
+              fi
             fi
 
-            MAX_SECONDS=$((345 * 60))
-            if (( TARGET_SECONDS > MAX_SECONDS )); then
-              echo "::warning::Requested duration exceeds safe 5h45m limit. Capping to 5h45m."
-              TARGET_SECONDS="${MAX_SECONDS}"
-            fi
+            publish_file "${out}" "${date_dir}"
+          }
 
-            DATE_DIR="$(date +%Y-%m-%d)"
-            TS="$(date +%Y-%m-%d_%H-%M-%S)"
-            OUT_FILE="/tmp/m3u8_work/${SAFE_CHANNEL}_${TS}_${QUALITY}.${OUT_EXT}"
+          # Runs in the background so encoding and uploading never pause capture
+          upload_worker() {
+            local part=0 done_flag
+            local files=()
+            while true; do
+              done_flag=0
+              [[ -f "${WORK}/capture.done" ]] && done_flag=1
+              mapfile -t files < <(find "${CAP_DIR}" -name '*.ts' -size +0 | sort)
+              # The newest file is still being written unless capture has ended
+              if (( ${#files[@]} > 1 || (done_flag == 1 && ${#files[@]} == 1) )); then
+                part=$((part + 1))
+                process_chunk "${files[0]}" "${part}"
+                [[ -f "${files[0]}" ]] && mv "${files[0]}" "${FAILED_DIR}/"
+                continue
+              fi
+              (( done_flag == 1 )) && break
+              sleep "${POLL_SECONDS}"
+            done
+          }
 
-            STREAM_URL="$(resolve_stream_url "${M3U8_URL}" "${QUALITY}")"
-            echo "Resolved stream URL ready. Recording for ${TARGET_SECONDS}s..."
-
-            mapfile -t CODEC_ARGS < <(build_ffmpeg_args)
-            UA_FFMPEG=()
-            if [[ -n "${USER_AGENT}" ]]; then
-              UA_FFMPEG+=(-user_agent "${USER_AGENT}")
-            fi
-
-            ffmpeg -y -nostdin -hide_banner -loglevel warning \
-              "${UA_FFMPEG[@]}" \
-              -fflags +genpts+discardcorrupt \
-              -thread_queue_size 4096 \
-              -rw_timeout 15000000 \
-              -reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 3 \
-              -i "${STREAM_URL}" \
-              -t "${TARGET_SECONDS}" \
-              -avoid_negative_ts make_zero \
-              -max_muxing_queue_size 4096 \
-              "${CODEC_ARGS[@]}" \
-              "${OUT_FILE}" || echo "::warning::ffmpeg exited with non-zero status; attempting to save partial recording."
-
-            save_file "${OUT_FILE}" "${DATE_DIR}"
-
-          else
-            # Helper: evaluate schedule_window (e.g. 5:55AM-9:00PM) in the selected timezone
-            check_schedule() {
-              python3 - "$TZ" "$SCHEDULE_WINDOW" << 'PYEOF'
+          # ---------- Schedule and handoff ----------
+          check_schedule() {
+            python3 - "$TZ" "$SCHEDULE_WINDOW" << 'PYEOF'
           import re, sys
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
@@ -560,12 +522,6 @@ jobs:
           except Exception:
               tz = ZoneInfo("UTC")
 
-          parts = re.split(r"\s*[-–to]+\s*", raw_window, maxsplit=1, flags=re.IGNORECASE)
-          if len(parts) != 2:
-              print("STATE=invalid")
-              print("SEC=0")
-              sys.exit(0)
-
           def parse_t(s):
               s = re.sub(r"\s+", "", s.upper())
               for fmt in ("%I:%M%p", "%I%p", "%H:%M", "%H"):
@@ -575,8 +531,9 @@ jobs:
                       pass
               return None
 
-          t_start = parse_t(parts[0])
-          t_end = parse_t(parts[1])
+          parts = re.split(r"\s*[-–to]+\s*", raw_window, maxsplit=1, flags=re.IGNORECASE)
+          t_start = parse_t(parts[0]) if len(parts) == 2 else None
+          t_end = parse_t(parts[1]) if len(parts) == 2 else None
           if t_start is None or t_end is None:
               print("STATE=invalid")
               print("SEC=0")
@@ -587,14 +544,10 @@ jobs:
           end_dt = now.replace(hour=t_end.hour, minute=t_end.minute, second=0, microsecond=0)
 
           if t_end <= t_start:
-              # Overnight window (e.g. 10:00PM-6:00AM)
               if now.time() >= t_start:
                   end_dt += timedelta(days=1)
               elif now.time() < t_end:
                   start_dt -= timedelta(days=1)
-              else:
-                  # Daytime gap between end_dt and start_dt
-                  pass
 
           if now < start_dt:
               print("STATE=before")
@@ -606,150 +559,248 @@ jobs:
               print("STATE=after")
               print("SEC=0")
           PYEOF
-            }
+          }
 
-            # Helper: trigger a continuation run of this exact workflow with identical inputs
-            trigger_next_run() {
-              # Extract workflow filename from github.workflow_ref (e.g. owner/repo/.github/workflows/record-m3u8.yml@refs/heads/main)
-              local wf_file
-              wf_file="$(echo "${WORKFLOW_REF}" | sed -E 's#^[^/]+/[^/]+/\.github/workflows/([^@]+)@.*#\1#')"
-              if [[ -z "${wf_file}" || "${wf_file}" == "${WORKFLOW_REF}" ]]; then
-                wf_file="record-m3u8.yml"
+          read_schedule() {
+            local out
+            out="$(check_schedule)"
+            SCHED_STATE="$(awk -F= '/^STATE=/{print $2}' <<< "${out}")"
+            SCHED_SEC="$(awk -F= '/^SEC=/{print $2}' <<< "${out}")"
+          }
+
+          trigger_next_run() {
+            local wf_file
+            wf_file="$(echo "${WORKFLOW_REF}" | sed -E 's#^[^/]+/[^/]+/\.github/workflows/([^@]+)@.*#\1#')"
+            if [[ -z "${wf_file}" || "${wf_file}" == "${WORKFLOW_REF}" ]]; then
+              wf_file="record-m3u8.yml"
+            fi
+            echo "=== Triggering continuation run of ${wf_file} on ${GITHUB_REF_NAME} ==="
+            gh workflow run "${wf_file}" --repo "${REPO_FULL}" --ref "${GITHUB_REF_NAME}" \
+              -f m3u8_url="${M3U8_URL}" \
+              -f channel_name="${RAW_CHANNEL}" \
+              -f quality="${QUALITY}" \
+              -f recording_mode="${RECORDING_MODE}" \
+              -f duration_value="${DURATION_VALUE}" \
+              -f duration_unit="${DURATION_UNIT}" \
+              -f copy_source="${COPY_SOURCE}" \
+              -f video_filter="${VIDEO_FILTER}" \
+              -f compress_mode="${COMPRESS_MODE}" \
+              -f video_codec="${VIDEO_CODEC}" \
+              -f video_bitrate="${VIDEO_BITRATE}" \
+              -f video_crf="${VIDEO_CRF}" \
+              -f audio_bitrate="${AUDIO_BITRATE}" \
+              -f output_format="${OUT_EXT}" \
+              -f release_per_chunk="${RELEASE_PER_CHUNK}" \
+              -f save_destination="${SAVE_DEST}" \
+              -f schedule_enabled="${SCHEDULE_ENABLED}" \
+              -f schedule_window="${SCHEDULE_WINDOW}" \
+              -f timezone="${TZ_NAME}" \
+              -f user_agent="${USER_AGENT}"
+          }
+
+          HANDOFF_AT=0
+          HANDOFF_DONE=0
+          maybe_handoff() {
+            (( HANDOFF_AT > 0 && HANDOFF_DONE == 0 && $(date +%s) >= HANDOFF_AT )) || return 0
+            if trigger_next_run; then
+              HANDOFF_DONE=1
+            else
+              echo "::warning::Could not start the next run; retrying in 30s."
+              HANDOFF_AT=$(($(date +%s) + 30))
+            fi
+            return 0
+          }
+
+          # ---------- Capture: one continuous ffmpeg, restarted only on failure ----------
+          capture_signature() {
+            find "${CAP_DIR}" -name '*.ts' -printf '%f %s\n' | sort | tail -n 1
+          }
+
+          stop_ffmpeg() {
+            local pid="$1" i
+            kill -TERM "${pid}" 2>/dev/null
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              kill -0 "${pid}" 2>/dev/null || return 0
+              sleep 1
+            done
+            kill -KILL "${pid}" 2>/dev/null
+            return 0
+          }
+
+          capture_stream() {
+            local stop="$1" remaining url pid now sig last_sig last_change started hard recorded fails=0
+              local progress=/tmp/m3u8_progress
+            local input_args=() duration_args=() stream_args=()
+            [[ "${QUALITY}" == "audio_only" ]] && stream_args=(-vn)
+
+            while true; do
+              maybe_handoff
+              (( stop - $(date +%s) < 15 )) && break
+              url="$(resolve_stream_url "${M3U8_URL}" "${QUALITY}")"
+              remaining=$((stop - $(date +%s)))
+              (( remaining < 1 )) && break
+
+              # No -reconnect_at_eof: on HLS it loops on the playlist and stalls
+              input_args=("${UA_FFMPEG[@]}" -fflags +genpts -thread_queue_size 4096 -rw_timeout 15000000
+                -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 3)
+              [[ "${url}" == *.m3u8* ]] && input_args+=(-seg_max_retry 5)
+
+              duration_args=()
+              hard="${stop}"
+              if [[ "${RECORDING_MODE}" == "single" ]]; then
+                duration_args=(-t "${remaining}")
+                hard=$((stop + 60))
               fi
 
-              echo "=== Triggering continuation run of ${wf_file} on branch ${GITHUB_REF_NAME} ==="
-              gh workflow run "${wf_file}"                 --repo "${REPO_FULL}"                 --ref "${GITHUB_REF_NAME}"                 -f m3u8_url="${M3U8_URL}"                 -f channel_name="${RAW_CHANNEL}"                 -f quality="${QUALITY}"                 -f recording_mode="${RECORDING_MODE}"                 -f duration_value="${DURATION_VALUE}"                 -f duration_unit="${DURATION_UNIT}"                 -f copy_source="${COPY_SOURCE}"                 -f video_filter="${VIDEO_FILTER}"                 -f compress_mode="${COMPRESS_MODE}"                 -f video_codec="${VIDEO_CODEC}"                 -f video_bitrate="${VIDEO_BITRATE}"                 -f video_crf="${VIDEO_CRF}"                 -f audio_bitrate="${AUDIO_BITRATE}"                 -f output_format="${OUT_EXT}"                 -f release_per_chunk="${RELEASE_PER_CHUNK}" -f save_destination="${SAVE_DEST}"                 -f schedule_enabled="${SCHEDULE_ENABLED}"                 -f schedule_window="${SCHEDULE_WINDOW}"                 -f timezone="${TZ_NAME}"                 -f user_agent="${USER_AGENT}"
-            }
+              echo "=== Capturing (${remaining}s left) ==="
+              started="$(date +%s)"
+              : > "${progress}"
+              ffmpeg -y -nostdin -hide_banner -loglevel warning \
+                "${input_args[@]}" -i "${url}" \
+                "${duration_args[@]}" "${stream_args[@]}" -c copy \
+                -avoid_negative_ts make_zero -max_muxing_queue_size 4096 \
+                -progress "${progress}" \
+                -f segment -segment_time "${SEGMENT_SECONDS}" -segment_format mpegts \
+                -reset_timestamps 1 -strftime 1 \
+                "${CAP_DIR}/${SAFE_CHANNEL}_%Y-%m-%d_%H-%M-%S_${QUALITY}_r${GITHUB_RUN_NUMBER}.ts" &
+              pid=$!
 
-            NEED_CONTINUE=0
-            CHUNK_NUM=1
-            UPLOAD_PIDS=()
+              last_sig="$(capture_signature)"
+              last_change="${started}"
+              while kill -0 "${pid}" 2>/dev/null; do
+                sleep "${POLL_SECONDS}"
+                maybe_handoff
+                now="$(date +%s)"
+                sig="$(capture_signature)"
+                if [[ "${sig}" != "${last_sig}" ]]; then
+                  last_sig="${sig}"
+                  last_change="${now}"
+                fi
+                if (( now >= hard )); then
+                  stop_ffmpeg "${pid}"
+                elif (( now - last_change >= STALL_SECONDS )); then
+                  echo "::warning::No data for ${STALL_SECONDS}s; reconnecting."
+                  stop_ffmpeg "${pid}"
+                fi
+              done
+              wait "${pid}" 2>/dev/null
+              find "${CAP_DIR}" -name '*.ts' -empty -delete
 
-            # If scheduled window is active, wait until start_time (or stop if past end_time)
+              now="$(date +%s)"
+              # A single recording is complete once ffmpeg has written the full duration
+              if [[ "${RECORDING_MODE}" == "single" ]]; then
+                recorded="$(awk -F= '/^out_time_us=[0-9]+$/{v=$2} END{print int(v/1000000)}' "${progress}")"
+                (( recorded >= remaining - 2 )) && break
+              fi
+              (( stop - now < 15 )) && break
+
+              if stream_ended "${url}"; then
+                if [[ "${RECORDING_MODE}" == "single" ]]; then
+                  echo "The stream has ended."
+                  break
+                fi
+                echo "Stream is off air; waiting for it to return."
+                while (( $(date +%s) < stop - 60 )); do
+                  sleep 30
+                  maybe_handoff
+                  stream_ended "$(resolve_stream_url "${M3U8_URL}" "${QUALITY}")" || break
+                done
+                continue
+              fi
+
+              if (( now - started < 60 )); then fails=$((fails + 1)); else fails=0; fi
+              echo "::warning::Capture stopped early; reconnecting."
+              sleep $((fails < 5 ? fails + 1 : 5))
+            done
+          }
+
+          # ---------- Main ----------
+          if [[ "${RECORDING_MODE}" == "single" ]]; then
+            if ! [[ "${DURATION_VALUE}" =~ ^[0-9]+$ ]] || (( DURATION_VALUE <= 0 )); then
+              echo "::error::Invalid duration_value '${DURATION_VALUE}'. Must be a positive integer."
+              exit 1
+            fi
+            if [[ "${DURATION_UNIT}" == "hours" ]]; then
+              TARGET_SECONDS=$((DURATION_VALUE * 3600))
+            else
+              TARGET_SECONDS=$((DURATION_VALUE * 60))
+            fi
+            MAX_SECONDS=$((SAFE_STOP_EPOCH - $(date +%s)))
+            if (( TARGET_SECONDS > MAX_SECONDS )); then
+              echo "::warning::Duration exceeds what one job can safely hold. Capping to ${MAX_SECONDS}s."
+              TARGET_SECONDS="${MAX_SECONDS}"
+            fi
+            STOP_EPOCH=$(($(date +%s) + TARGET_SECONDS))
+          else
+            STOP_EPOCH="${SAFE_STOP_EPOCH}"
             if [[ "${SCHEDULE_ENABLED}" == "true" ]]; then
               while true; do
-                SCHED_OUT="$(check_schedule)"
-                SCHED_STATE="$(echo "${SCHED_OUT}" | awk -F= '/^STATE=/{print $2}')"
-                SCHED_SEC="$(echo "${SCHED_OUT}" | awk -F= '/^SEC=/{print $2}')"
-
-                if [[ "${SCHED_STATE}" == "invalid" ]]; then
-                  echo "::error::Invalid schedule_window '${SCHEDULE_WINDOW}'. Use format like '5:55AM-9:00PM' or '05:55-21:00'."
-                  exit 1
+                read_schedule
+                if [[ "${SCHED_STATE}" == "inside" ]]; then
+                  break
                 elif [[ "${SCHED_STATE}" == "after" ]]; then
-                  echo "Current time in ${TZ} is past the scheduled window (${SCHEDULE_WINDOW}). Stopping without recording."
+                  echo "Past the scheduled window (${SCHEDULE_WINDOW} ${TZ}). Nothing to record."
                   exit 0
-                elif [[ "${SCHED_STATE}" == "inside" ]]; then
-                  echo "Inside scheduled window ${SCHEDULE_WINDOW} (${TZ}); ~${SCHED_SEC}s remaining."
-                  break
-                else
-                  NOW="$(date +%s)"
-                  JOB_REM=$((SAFE_STOP_EPOCH - NOW))
-                  if (( JOB_REM < 60 )); then
-                    echo "Still before schedule start (${SCHED_SEC}s left) and approaching 6h job limit. Triggering next run to continue waiting."
-                    trigger_next_run
-                    exit 0
-                  fi
-                  SLEEP_FOR=$((SCHED_SEC < JOB_REM ? SCHED_SEC : JOB_REM))
-                  echo "Before scheduled start (${SCHEDULE_WINDOW} ${TZ}). Waiting ${SLEEP_FOR}s..."
-                  sleep "${SLEEP_FOR}"
+                elif [[ "${SCHED_STATE}" != "before" ]]; then
+                  echo "::error::Invalid schedule_window '${SCHEDULE_WINDOW}'. Use e.g. '5:55AM-9:00PM' or '05:55-21:00'."
+                  exit 1
                 fi
+                JOB_REM=$((SAFE_STOP_EPOCH - $(date +%s)))
+                if (( JOB_REM <= 900 && SCHED_SEC > JOB_REM - 600 )); then
+                  echo "Start time is close to this job's limit; handing over to a new run."
+                  trigger_next_run || { sleep 30; trigger_next_run; }
+                  exit $?
+                fi
+                SLEEP_FOR=$((SCHED_SEC < JOB_REM - 900 ? SCHED_SEC : JOB_REM - 900))
+                (( SLEEP_FOR < 1 )) && SLEEP_FOR="${SCHED_SEC}"
+                echo "Waiting ${SLEEP_FOR}s for the scheduled start..."
+                sleep $((SLEEP_FOR + 1))
               done
-            fi
-
-            # hour_to_hour loop: record 1-hour chunks continuously until ~5h45m safe limit (or schedule_end)
-            while true; do
-              NOW="$(date +%s)"
-              REMAINING=$((SAFE_STOP_EPOCH - NOW))
-              if (( REMAINING < 30 )); then
-                echo "Approaching GitHub Actions 6-hour limit after $((CHUNK_NUM - 1)) chunk(s)."
-                if [[ "${SCHEDULE_ENABLED}" == "true" ]]; then
-                  SCHED_OUT="$(check_schedule)"
-                  SCHED_STATE="$(echo "${SCHED_OUT}" | awk -F= '/^STATE=/{print $2}')"
-                  if [[ "${SCHED_STATE}" == "inside" ]]; then
-                    NEED_CONTINUE=1
-                  fi
-                fi
-                break
-              fi
-
-              # Record 1 hour + 30 seconds (3630s) per chunk with a 30s overlap so the next chunk starts at 3600s with zero gap
-              HANDOFF_SECONDS=3600
-              CHUNK_SECONDS=3630
-              if (( REMAINING < CHUNK_SECONDS )); then
-                CHUNK_SECONDS="${REMAINING}"
-              fi
-
-              if [[ "${SCHEDULE_ENABLED}" == "true" ]]; then
-                SCHED_OUT="$(check_schedule)"
-                SCHED_STATE="$(echo "${SCHED_OUT}" | awk -F= '/^STATE=/{print $2}')"
-                SCHED_SEC="$(echo "${SCHED_OUT}" | awk -F= '/^SEC=/{print $2}')"
-                if [[ "${SCHED_STATE}" != "inside" || "${SCHED_SEC}" -lt 15 ]]; then
-                  echo "Scheduled window (${SCHEDULE_WINDOW} ${TZ}) ended. Stopping cleanly."
-                  break
-                fi
-                if (( SCHED_SEC < CHUNK_SECONDS )); then
-                  CHUNK_SECONDS="${SCHED_SEC}"
-                fi
-              fi
-
-              DATE_DIR="$(date +%Y-%m-%d)"
-              TS="$(date +%Y-%m-%d_%H-%M-%S)"
-              PART_TAG="$(printf 'part%02d' "${CHUNK_NUM}")"
-              OUT_FILE="/tmp/m3u8_work/${SAFE_CHANNEL}_${TS}_${QUALITY}_${PART_TAG}.${OUT_EXT}"
-
-              echo "=== Starting chunk #${CHUNK_NUM} (${CHUNK_SECONDS}s, 30s overlap) ==="
-              STREAM_URL="$(resolve_stream_url "${M3U8_URL}" "${QUALITY}")"
-
-              mapfile -t CODEC_ARGS < <(build_ffmpeg_args)
-              UA_FFMPEG=()
-              if [[ -n "${USER_AGENT}" ]]; then
-                UA_FFMPEG+=(-user_agent "${USER_AGENT}")
-              fi
-
-              # Run chunk recording + upload in background so next chunk starts at the 1-hour mark (3600s)
-              (
-                ffmpeg -y -nostdin -hide_banner -loglevel warning \
-                  "${UA_FFMPEG[@]}" \
-                  -fflags +genpts+discardcorrupt \
-                  -thread_queue_size 4096 \
-                  -rw_timeout 15000000 \
-                  -reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 3 \
-                  -i "${STREAM_URL}" \
-                  -t "${CHUNK_SECONDS}" \
-                  -avoid_negative_ts make_zero \
-                  -max_muxing_queue_size 4096 \
-                  "${CODEC_ARGS[@]}" \
-                  "${OUT_FILE}" || echo "::warning::Chunk #${CHUNK_NUM} ended early; saving partial file if present."
-
-                save_file "${OUT_FILE}" "${DATE_DIR}" || echo "::warning::Could not save chunk #${CHUNK_NUM}."
-              ) &
-              CHUNK_PID="$!"
-              UPLOAD_PIDS+=("${CHUNK_PID}")
-
-              if (( CHUNK_SECONDS > HANDOFF_SECONDS && REMAINING > HANDOFF_SECONDS + 30 )); then
-                echo "Chunk #${CHUNK_NUM} running (PID ${CHUNK_PID}). Waiting ${HANDOFF_SECONDS}s before launching next chunk for 30s gap-free overlap..."
-                sleep "${HANDOFF_SECONDS}"
+              END_EPOCH=$(($(date +%s) + SCHED_SEC))
+              if (( END_EPOCH <= SAFE_STOP_EPOCH + 600 )); then
+                STOP_EPOCH="${END_EPOCH}"
               else
-                echo "Final/short chunk #${CHUNK_NUM} running (PID ${CHUNK_PID}). Waiting for completion..."
-                wait "${CHUNK_PID}" || echo "::warning::Chunk #${CHUNK_NUM} worker finished with non-zero status."
+                HANDOFF_AT=$((SAFE_STOP_EPOCH - HANDOFF_LEAD))
               fi
-
-              CHUNK_NUM=$((CHUNK_NUM + 1))
-            done
-
-            # Wait for any in-flight background uploads before exiting (or before the next run finishes)
-            if (( ${#UPLOAD_PIDS[@]} > 0 )); then
-              echo "Waiting for ${#UPLOAD_PIDS[@]} background upload(s) to finish..."
-              for pid in "${UPLOAD_PIDS[@]}"; do
-                wait "${pid}" || echo "::warning::Background upload PID ${pid} finished with non-zero status."
-              done
-              echo "All background uploads completed."
-            fi
-
-            if (( NEED_CONTINUE == 1 )); then
-              trigger_next_run
             fi
           fi
 
-          rm -rf /tmp/m3u8_work
+          if [[ "${SAVE_DEST}" == "release" && "${RELEASE_PER_CHUNK}" != "true" ]]; then
+            gh release view "${RELEASE_TAG}" >/dev/null 2>&1 || gh release create "${RELEASE_TAG}" \
+              --title "${RAW_CHANNEL} — ${RUN_DATE} (${QUALITY})" \
+              --notes "Automated M3U8 recording (${RECORDING_MODE}, ${QUALITY}, ${TZ})"
+          fi
+
+          mapfile -t CODEC_ARGS < <(build_ffmpeg_args)
+          rm -f "${WORK}/capture.done" "${SAVED_MARK}"
+
+          upload_worker &
+          WORKER_PID=$!
+
+          capture_stream "${STOP_EPOCH}"
+
+          touch "${WORK}/capture.done"
+          echo "Capture finished; waiting for remaining uploads..."
+          wait "${WORKER_PID}"
+
+          rm -f "${WORK}/capture.done"
+          find "${WORK}" -type f -empty -delete
+          if [[ -n "$(find "${WORK}" -type f)" ]]; then
+            echo "::error::Some files could not be saved; they will be attached to this run as an artifact."
+            exit 1
+          fi
+          if [[ ! -f "${SAVED_MARK}" ]]; then
+            echo "::error::Nothing was recorded. Check the stream URL and User-Agent."
+            exit 1
+          fi
           echo "=== Recording job finished ==="
+
+      - name: Keep any unsaved footage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsaved-footage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/m3u8_work
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
