@@ -347,7 +347,11 @@ jobs:
                 tinterlace_bff) args+=(-vf "tinterlace=interleave_bottom") ;;
               esac
 
-              args+=(-c:v "${VIDEO_CODEC}" -preset veryfast)
+              if [[ "${VIDEO_CODEC}" == "libx265" ]]; then
+                args+=(-c:v libx265 -preset ultrafast -threads 0)
+              else
+                args+=(-c:v libx264 -preset superfast -threads 0)
+              fi
 
               if [[ -n "${VIDEO_BITRATE}" ]]; then
                 args+=(-b:v "${VIDEO_BITRATE}")
@@ -527,11 +531,16 @@ jobs:
               UA_FFMPEG+=(-user_agent "${USER_AGENT}")
             fi
 
-            ffmpeg -y -hide_banner -loglevel warning \
+            ffmpeg -y -nostdin -hide_banner -loglevel warning \
               "${UA_FFMPEG[@]}" \
-              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -fflags +genpts+discardcorrupt \
+              -thread_queue_size 4096 \
+              -rw_timeout 15000000 \
+              -reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 3 \
               -i "${STREAM_URL}" \
               -t "${TARGET_SECONDS}" \
+              -avoid_negative_ts make_zero \
+              -max_muxing_queue_size 4096 \
               "${CODEC_ARGS[@]}" \
               "${OUT_FILE}" || echo "::warning::ffmpeg exited with non-zero status; attempting to save partial recording."
 
@@ -699,11 +708,16 @@ jobs:
 
               # Run chunk recording + upload in background so next chunk starts at the 1-hour mark (3600s)
               (
-                ffmpeg -y -hide_banner -loglevel warning \
+                ffmpeg -y -nostdin -hide_banner -loglevel warning \
                   "${UA_FFMPEG[@]}" \
-                  -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+                  -fflags +genpts+discardcorrupt \
+                  -thread_queue_size 4096 \
+                  -rw_timeout 15000000 \
+                  -reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 3 \
                   -i "${STREAM_URL}" \
                   -t "${CHUNK_SECONDS}" \
+                  -avoid_negative_ts make_zero \
+                  -max_muxing_queue_size 4096 \
                   "${CODEC_ARGS[@]}" \
                   "${OUT_FILE}" || echo "::warning::Chunk #${CHUNK_NUM} ended early; saving partial file if present."
 
