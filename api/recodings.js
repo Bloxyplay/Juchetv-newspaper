@@ -47,7 +47,10 @@ async function stream(req, res, url) {
 const botName = (login) =>
   login === "github-actions[bot]" ? "Juche TV Recorder" : login || "unknown";
 
-// ?progress shows the latest GitHub Actions (yml workflow) runs and how far along they are
+// Only these workflow files (in .github/workflows) appear in ?progress
+const WORKFLOWS = ["record-m3u8.yml", "render-highlight (1).yml"];
+
+// ?progress shows the latest runs of those workflows and how far along they are
 async function progress(res, headers) {
   const get = async (path) => {
     const r = await fetch(`https://api.github.com/repos/${REPO}/actions/${path}`, { headers });
@@ -55,7 +58,12 @@ async function progress(res, headers) {
     return r.json();
   };
   try {
-    const { workflow_runs } = await get("runs?per_page=10");
+    const lists = await Promise.all(WORKFLOWS.map((file) =>
+      get(`workflows/${encodeURIComponent(file)}/runs?per_page=10`)
+    ));
+    const workflow_runs = lists
+      .flatMap((list) => list.workflow_runs)
+      .sort((a, b) => b.run_started_at.localeCompare(a.run_started_at));
     const runs = await Promise.all(workflow_runs.map(async (run) => {
       const done = run.status === "completed";
       const info = {
