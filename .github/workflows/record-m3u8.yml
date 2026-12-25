@@ -430,8 +430,8 @@ jobs:
                 if gh release create "${target_tag}" "${filepath}" \
                   --title "${rel_title}" \
                   --notes "${chunk_notes}"; then
-                  rm -f "${filepath}"
-                  echo "Released successfully: ${target_tag}"
+                  rm -f "${filepath}" "${filepath}".*
+                  echo "Released and removed local file from runner: ${target_tag}"
                 else
                   echo "::error::Failed to create release ${target_tag} with ${filename}."
                   return 1
@@ -439,8 +439,8 @@ jobs:
               else
                 echo "Uploading ${filename} to release ${target_tag}..."
                 if gh release upload "${target_tag}" "${filepath}" --clobber; then
-                  rm -f "${filepath}"
-                  echo "Uploaded successfully to release."
+                  rm -f "${filepath}" "${filepath}".*
+                  echo "Uploaded and removed local file from runner."
                 else
                   echo "::error::Failed to upload ${filename} to release."
                   return 1
@@ -479,7 +479,10 @@ jobs:
                     echo "::error::Failed to push ${filename} to repository."
                     exit 1
                   fi
-                  echo "Committed and pushed to ${target_dir}/${filename}"
+                  # Remove local copy from the Actions runner after push succeeds (keeps remote repo intact)
+                  git update-index --skip-worktree "${target_dir}/${filename}" 2>/dev/null || true
+                  rm -f "${target_dir}/${filename}" "${filepath}" "${filepath}".*
+                  echo "Committed, pushed, and removed local copy from runner: ${target_dir}/${filename}"
                 fi
               ) 9>/tmp/m3u8_git.lock
             fi
@@ -660,7 +663,9 @@ jobs:
                 break
               fi
 
-              CHUNK_SECONDS=3600
+              # Record 1 hour + 30 seconds (3630s) per chunk with a 30s overlap so the next chunk starts at 3600s with zero gap
+              HANDOFF_SECONDS=3600
+              CHUNK_SECONDS=3630
               if (( REMAINING < CHUNK_SECONDS )); then
                 CHUNK_SECONDS="${REMAINING}"
               fi
@@ -683,7 +688,7 @@ jobs:
               PART_TAG="$(printf 'part%02d' "${CHUNK_NUM}")"
               OUT_FILE="/tmp/m3u8_work/${SAFE_CHANNEL}_${TS}_${QUALITY}_${PART_TAG}.${OUT_EXT}"
 
-              echo "=== Starting chunk #${CHUNK_NUM} (${CHUNK_SECONDS}s) ==="
+              echo "=== Starting chunk #${CHUNK_NUM} (${CHUNK_SECONDS}s, 30s overlap) ==="
               STREAM_URL="$(resolve_stream_url "${M3U8_URL}" "${QUALITY}")"
 
               mapfile -t CODEC_ARGS < <(build_ffmpeg_args)
@@ -692,14 +697,28 @@ jobs:
                 UA_FFMPEG+=(-user_agent "${USER_AGENT}")
               fi
 
-              ffmpeg -y -hide_banner -loglevel warning                 "${UA_FFMPEG[@]}"                 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5                 -i "${STREAM_URL}"                 -t "${CHUNK_SECONDS}"                 "${CODEC_ARGS[@]}"                 "${OUT_FILE}" || echo "::warning::Chunk #${CHUNK_NUM} ended early; saving partial file if present."
-
-              # Upload/commit completed chunk in the background so the next chunk starts immediately with no gap
+              # Run chunk recording + upload in background so next chunk starts at the 1-hour mark (3600s)
               (
+                ffmpeg -y -hide_banner -loglevel warning \
+                  "${UA_FFMPEG[@]}" \
+                  -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+                  -i "${STREAM_URL}" \
+                  -t "${CHUNK_SECONDS}" \
+                  "${CODEC_ARGS[@]}" \
+                  "${OUT_FILE}" || echo "::warning::Chunk #${CHUNK_NUM} ended early; saving partial file if present."
+
                 save_file "${OUT_FILE}" "${DATE_DIR}" || echo "::warning::Could not save chunk #${CHUNK_NUM}."
               ) &
-              UPLOAD_PIDS+=("$!")
-              echo "Started background upload for chunk #${CHUNK_NUM} (PID $!). Immediately moving to next chunk..."
+              CHUNK_PID="$!"
+              UPLOAD_PIDS+=("${CHUNK_PID}")
+
+              if (( CHUNK_SECONDS > HANDOFF_SECONDS && REMAINING > HANDOFF_SECONDS + 30 )); then
+                echo "Chunk #${CHUNK_NUM} running (PID ${CHUNK_PID}). Waiting ${HANDOFF_SECONDS}s before launching next chunk for 30s gap-free overlap..."
+                sleep "${HANDOFF_SECONDS}"
+              else
+                echo "Final/short chunk #${CHUNK_NUM} running (PID ${CHUNK_PID}). Waiting for completion..."
+                wait "${CHUNK_PID}" || echo "::warning::Chunk #${CHUNK_NUM} worker finished with non-zero status."
+              fi
 
               CHUNK_NUM=$((CHUNK_NUM + 1))
             done
@@ -718,4 +737,5 @@ jobs:
             fi
           fi
 
+          rm -rf /tmp/m3u8_work
           echo "=== Recording job finished ==="
